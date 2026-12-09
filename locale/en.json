@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Worktrees",
+    "description": "See every checkout of a repository (the primary checkout plus its worktrees) in the session's right sidebar: branch, commits ahead of and behind the base, committed and uncommitted line changes, and the run/ instances that exist in each one. Enter moves this session's working directory into a checkout; Create and enter makes a new branch through the host worktree runtime and moves there. Both go through the host workingDirectory service, the same implementation behind the agent's working_directory tool."
+  }
+}

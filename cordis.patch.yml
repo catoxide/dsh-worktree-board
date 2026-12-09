@@ -1,0 +1,9 @@
+# 把「工作树」页面挂进 DSH 组合。
+# repository：主检出路径。会话目录本身就在某个仓库里时可以留空，
+#             留空时会从会话当前目录向上找仓库。
+- insert:
+    - id: worktree-board
+      name: dsh-worktree-board
+      config:
+        repository: 'D:\Software\MC develop pack\Neoforge\catoxides-battle-rebuild-241'
+        base: main
