@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const KIND = 'worktree-board'
     const TAB_ID = 'dsh-worktree-board'
     const NS = 'worktreeBoard'
-    const BUILD = 'v30'
+    const BUILD = 'v31'
     const API_BASE = '/dsh-worktree/api'
     const GATE_HEADER = 'x-dsh-worktree-board'
 
@@ -137,8 +137,19 @@ window.__ModuleLoader__.load({
       discardWarn: '会删除检出目录并删掉这条分支；没推送的提交和未提交的改动都会一起没有。',
       merge: '合并',
       merging: '合并中…',
-      mergeTip: '把这条分支整块合并进主线（git merge --no-ff）',
-      mergeNothing: '内容已经一样，没有待合入的改动',
+      mergeTip: '把这条分支整块合并进主线',
+      mergeStrategy: '合并方式',
+      mergeFf: '快进',
+      mergeFfTip: '目标直接指到源，不产生合并提交（目标必须是源的祖先）',
+      mergeMerge: '合并提交',
+      mergeMergeTip: '生成一个合并提交，历史里看得见这次合并',
+      mergeRebase: '变基',
+      mergeRebaseTip: '把源的提交重放到目标上再快进，历史变直；源分支会被改写',
+      mergeWhySameContent: '两边内容已经一样',
+      mergeWhyNotAncestor: '目标不是源的祖先，快进不了',
+      mergeWhyConflicts: '有代码冲突',
+      mergeWhyDesignConflict: 'design 有冲突文件',
+      mergeWhyDirtySource: '源检出有未提交改动，变基不了',      mergeNothing: '内容已经一样，没有待合入的改动',
       mergeTitle: '合并确认',
       mergeFromAgent: '由 Agent 发起',
       mergeSource: '源分支',
@@ -242,7 +253,19 @@ window.__ModuleLoader__.load({
       discardWarn: 'Removes the checkout directory and deletes its branch; unpushed commits and uncommitted changes go with it.',
       merge: 'Merge',
       merging: 'Merging…',
-      mergeTip: 'Merge this whole branch into the primary checkout (git merge --no-ff)',
+      mergeTip: 'Merge this whole branch into the primary checkout',
+      mergeStrategy: 'Strategy',
+      mergeFf: 'Fast-forward',
+      mergeFfTip: 'Move the target straight to the source; no merge commit (target must be an ancestor of the source)',
+      mergeMerge: 'Merge commit',
+      mergeMergeTip: 'Create a merge commit; the merge stays visible in history',
+      mergeRebase: 'Rebase',
+      mergeRebaseTip: 'Replay the source commits on top of the target, then fast-forward; history straightens but the source branch is rewritten',
+      mergeWhySameContent: 'both sides have identical content',
+      mergeWhyNotAncestor: 'target is not an ancestor of the source',
+      mergeWhyConflicts: 'code conflicts',
+      mergeWhyDesignConflict: 'design files conflict',
+      mergeWhyDirtySource: 'source checkout has uncommitted changes',
       mergeNothing: 'Content is identical; nothing pending to merge',
       mergeTitle: 'Confirm merge',
       mergeFromAgent: 'Requested by the agent',
@@ -300,6 +323,9 @@ window.__ModuleLoader__.load({
 .wtb-modal-row { display:flex; gap:8px; font-size:11.5px; align-items:baseline; }
 .wtb-modal-k { flex:none; width:96px; color:var(--dsw-alias-label-secondary); }
 .wtb-modal-v { flex:1; min-width:0; word-break:break-word; }
+.wtb-strategy-row { align-items:flex-start; margin-top:3px; }
+.wtb-strategy-opts { flex:1; display:flex; flex-wrap:wrap; gap:6px; }
+.wtb-strategy-opts .wtb-btn { font-size:11px; padding:3px 8px; }
 .wtb-modal-foot { display:flex; justify-content:flex-end; gap:8px; padding:8px 12px 10px; border-top:1px solid var(--dsw-alias-border-l1); }
 .wtb-btn-primary { border-color:transparent; background:var(--dsw-alias-label-primary); color:var(--dsw-alias-bg-base); font-weight:600; }
 .wtb-btn-primary:hover:not(:disabled) { background:var(--dsw-alias-label-primary); opacity:.88; }
@@ -662,6 +688,27 @@ window.__ModuleLoader__.load({
       const { modal, t, busy, onConfirm, onCancel } = props
       const preview = modal.preview
       const files = preview.files ?? { files: 0, added: 0, deleted: 0 }
+      // 老预演没有 strategies 字段时按能算出来的退：ff 看祖先，rebase 看源检出是否干净
+      const strategies = preview.strategies ?? {
+        ff: { available: preview.canFastForward === true, code: null, reason: null },
+        merge: { available: true, code: null, reason: null },
+        rebase: { available: preview.canRebase === true, code: null, reason: null },
+      }
+      const ORDER = ['ff', 'merge', 'rebase']
+      const LABEL = { ff: 'mergeFf', merge: 'mergeMerge', rebase: 'mergeRebase' }
+      const TIP = { ff: 'mergeFfTip', merge: 'mergeMergeTip', rebase: 'mergeRebaseTip' }
+      const WHY = {
+        sameContent: 'mergeWhySameContent',
+        notAncestor: 'mergeWhyNotAncestor',
+        conflicts: 'mergeWhyConflicts',
+        designConflict: 'mergeWhyDesignConflict',
+        dirtySource: 'mergeWhyDirtySource',
+      }
+      const firstAvailable = ORDER.find((key) => strategies[key]?.available) ?? 'merge'
+      const [strategy, setStrategy] = useState(firstAvailable)
+      const chosen = strategies[strategy] ?? { available: false, code: null, reason: null }
+      const allBlocked = ORDER.every((key) => !strategies[key]?.available)
+      const whyOf = (info) => (info?.code ? t(WHY[info.code] ?? '') : null) ?? info?.reason ?? null
       const rows = [
         [t('mergeSource'), preview.sourceBranch],
         [t('mergeTarget'), preview.targetBranch],
@@ -681,7 +728,27 @@ window.__ModuleLoader__.load({
             rows.map(([key, value], index) => h('div', { key: index, className: 'wtb-modal-row' },
               h('span', { className: 'wtb-modal-k' }, key),
               h('span', { className: 'wtb-modal-v' }, value))),
-            preview.blocked ? h('div', { className: 'wtb-msg wtb-msg-error' }, preview.blocked) : null,
+            h('div', { className: 'wtb-modal-row wtb-strategy-row' },
+              h('span', { className: 'wtb-modal-k' }, t('mergeStrategy')),
+              h('div', { className: 'wtb-strategy-opts' },
+                ORDER.map((key) => {
+                  const info = strategies[key] ?? {}
+                  const why = whyOf(info)
+                  return h('button', {
+                    key,
+                    type: 'button',
+                    className: 'wtb-btn' + (strategy === key ? ' wtb-btn-primary' : ''),
+                    disabled: info.available !== true,
+                    title: why ?? t(TIP[key]),
+                    onClick: () => setStrategy(key),
+                  }, t(LABEL[key]))
+                }))),
+            allBlocked && preview.blocked
+              ? h('div', { className: 'wtb-msg wtb-msg-error' }, preview.blocked)
+              : null,
+            !chosen.available && whyOf(chosen)
+              ? h('div', { className: 'wtb-msg wtb-msg-error' }, whyOf(chosen))
+              : null,
             !preview.blocked && preview.targetUntracked > 0
               ? h('div', { className: 'wtb-msg' }, t('mergeUntracked').replace('{n}', String(preview.targetUntracked)))
               : null,
@@ -693,8 +760,8 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               className: 'wtb-btn wtb-btn-primary',
-              onClick: onConfirm,
-              disabled: busy === 'merge' || Boolean(preview.blocked),
+              onClick: () => onConfirm(strategy),
+              disabled: busy === 'merge' || chosen.available !== true,
             }, busy === 'merge' ? t('merging') : t('mergeConfirm')))))
     }
 
@@ -850,15 +917,15 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId])
 
-      const confirmMerge = useCallback(async () => {
+      const confirmMerge = useCallback(async (strategy) => {
         if (!modal) return
         setBusy('merge')
         setError(null)
         try {
           const result = modal.id
-            ? await postAction({ session: sessionId, op: 'confirm-merge', id: modal.id })
-            : await postAction({ session: sessionId, op: 'merge', path: modal.path })
-          let text = `已把 ${result.branch} 整块合并进 ${result.targetBranch}（${result.commits} 个提交）`
+            ? await postAction({ session: sessionId, op: 'confirm-merge', id: modal.id, strategy })
+            : await postAction({ session: sessionId, op: 'merge', path: modal.path, strategy })
+          let text = `已把 ${result.branch} 整块合并进 ${result.targetBranch}（${result.commits} 个提交，${result.strategy ?? 'merge'}）`
           const drift = result.ignoredDrift ?? []
           if (drift.length > 0) {
             text += `\n另有 ${drift.length} 个被 ignore 的文件没跟着合并：${drift.slice(0, 6).join('、')}${drift.length > 6 ? ' …' : ''}`
@@ -1241,7 +1308,7 @@ window.__ModuleLoader__.load({
         modal
           ? h(MergeModal, {
             modal, t, busy,
-            onConfirm: () => { void confirmMerge() },
+            onConfirm: (strategy) => { void confirmMerge(strategy) },
             onCancel: () => { void cancelMerge() },
           })
           : null,
