@@ -15,25 +15,79 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import crypto from 'node:crypto'
-import { execFile, execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { buildRows, parseCommits } from './src/graph.js'
+import {
+  checkoutSummary,
+  conflictFiles,
+  contentDiff,
+  countFileLines,
+  dirtyPaths,
+  findRepo,
+  listRefs,
+  listWorktrees,
+  parseShortstat,
+  refExists,
+  runGit,
+  samePath,
+  splitStatus,
+} from './src/git.js'
+import { registerWorktreeTools } from './src/tools.js'
+import { MERGE_STRATEGIES, planStrategies } from './src/merge.js'
+import { describeLaunches, killLaunch, stopLaunch } from './src/adapter-mc.js'
+import { resolveLayout } from './src/project.js'
+import {
+  DEFAULT_PRIVATE_DOCS,
+  applyDesignPlan,
+  commitDesignToStore,
+  copyDesignFromPrimary,
+  designLog,
+  designMergePlan,
+  designStoreDir,
+  linkSharedDir,
+  listFilesDeep,
+  storeGit,
+  unlinkSharedDir,
+} from './src/design-store.js'
+import {
+  checkoutIdFor,
+  displayForPath,
+  displayNameOf,
+  nameKey,
+  readNames,
+  writeNames,
+} from './src/names.js'
+import { killCheckoutHolders, removeDirNow } from './src/win-disk.js'
 
 export const name = 'worktree-board'
-export const inject = ['webServer', 'workingDirectory', 'agents']
+export const inject = ['webServer', 'workingDirectory', 'agents', 'tools']
+
+// 导出给测试用：合并执行器要能在真仓库上跑一遍才算数（面板的 exports 映射里没有它们）
+export { mergeCheckouts, mergePreview }
 
 const BUNDLE_DIR = path.dirname(fileURLToPath(import.meta.url))
-const RENAME_SCRIPT = path.join(BUNDLE_DIR, 'rename-window.ps1')
 
-/** 启动后把窗口标题改成实例名 —— 多个客户端同时开时才分得清。失败只是标题不变。 */
-function renameClientWindow(title, gameDir) {
+/**
+ * 插件自己所在的仓库根（同步，只查一次）。
+ *
+ * AI 不许合并进这里：工具是给 AI 用的，被改的却是工具自己 —— 那就成了后门。
+ * 插件装在非 git 目录里时返回 null，这条约束就不生效。
+ */
+let selfRepoRootCache = null
+let selfRepoRootResolved = false
+function selfRepoRoot() {
+  if (selfRepoRootResolved) return selfRepoRootCache
+  selfRepoRootResolved = true
   try {
-    const child = spawn('powershell.exe', [
-      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-File', RENAME_SCRIPT, '-Title', title, '-Match', gameDir,
-    ], { detached: true, stdio: 'ignore', windowsHide: true })
-    child.unref()
-  } catch { /* 锦上添花，失败不影响游戏 */ }
+    const out = execFileSync('git', ['-C', BUNDLE_DIR, 'rev-parse', '--show-toplevel'], {
+      windowsHide: true, maxBuffer: 1024 * 1024,
+    }).toString().trim()
+    selfRepoRootCache = out === '' ? null : out
+  } catch {
+    selfRepoRootCache = null
+  }
+  return selfRepoRootCache
 }
 
 const API_BASE = '/dsh-worktree/api'
@@ -50,376 +104,79 @@ function invalidateState(cache) {
   stateEpoch += 1
   cache.clear()
 }
-const RESERVED_RUN_DIRS = new Set([
-  'client', 'server', 'gameTestServer', 'junit', 'data', 'downloads',
-  'logs', 'mods', 'config', 'defaultconfigs', 'crash-reports', 'saves', 'resourcepacks',
-])
 
 // ─────────────────────────────────────────────────────────────── git 原语
 
-function runGit(cwd, args, maxBuffer = 16 * 1024 * 1024) {
-  return new Promise((resolve) => {
-    execFile('git', ['-C', cwd, ...args], { maxBuffer, windowsHide: true }, (error, stdout, stderr) => {
-      resolve({
-        ok: !error,
-        out: String(stdout ?? ''),
-        err: String(stderr ?? '').trim(),
-      })
-    })
-  })
-}
+// git 的原语住在 src/git.js —— 面板和模型工具从同一处取事实，两边看到的必须一致。
 
-/** 未提交条目分两类：改过的（合并会覆盖它）和纯未跟踪的（合并一般不碰）。 */
-function splitStatus(porcelainOut) {
-  const lines = String(porcelainOut ?? '').split('\n').filter((line) => line !== '')
-  return {
-    tracked: lines.filter((line) => !line.startsWith('??')),
-    untracked: lines.filter((line) => line.startsWith('??')),
-  }
-}
-
-function parseShortstat(text) {
-  let files = 0
-  let added = 0
-  let deleted = 0
-  const f = /(\d+)\s+files? changed/u.exec(text)
-  const a = /(\d+)\s+insertions?\(\+\)/u.exec(text)
-  const d = /(\d+)\s+deletions?\(-\)/u.exec(text)
-  if (f) files = Number(f[1])
-  if (a) added = Number(a[1])
-  if (d) deleted = Number(d[1])
-  return { files, added, deleted, net: added - deleted }
-}
-
-/** 从任意目录向上找仓库根；worktree 里的 .git 是文件，master 的 rev-parse 同样认。 */
-async function findRepo(from) {
-  if (typeof from !== 'string' || from.trim() === '') return null
-  const probe = await runGit(from, ['rev-parse', '--show-toplevel'])
-  if (!probe.ok) return null
-  const root = probe.out.trim()
-  return root === '' ? null : root
-}
-
-async function listWorktrees(repoRoot) {
-  const res = await runGit(repoRoot, ['worktree', 'list', '--porcelain'])
-  if (!res.ok) throw new Error(`git worktree list 失败：${res.err || '未知错误'}`)
-  const entries = []
-  let cur = null
-  for (const line of res.out.split('\n')) {
-    if (line.startsWith('worktree ')) {
-      if (cur) entries.push(cur)
-      cur = { path: line.slice(9).trim(), head: '', branch: '', detached: false }
-    } else if (line.startsWith('HEAD ') && cur) {
-      cur.head = line.slice(5).trim()
-    } else if (line.startsWith('branch refs/heads/') && cur) {
-      cur.branch = line.slice(18).trim()
-    } else if (line === 'detached' && cur) {
-      cur.branch = '(detached)'
-      cur.detached = true
-    }
-  }
-  if (cur) entries.push(cur)
-  return entries.filter((entry) => {
-    try {
-      return fs.statSync(entry.path).isDirectory()
-    } catch {
-      return false
-    }
-  })
-}
-
-function parseRefs(text) {
-  if (typeof text !== 'string' || text.trim() === '') return []
-  return text
-    .replace(/^[\s(]+/u, '')
-    .replace(/[\s)]+$/u, '')
-    .split(',')
-    .map((part) => part.trim())
-    .filter((part) => part !== '')
-    .map((part) => (part.startsWith('HEAD -> ') ? part.slice(8).trim() : part))
-}
-
-/** 提交图：按 git 的 date-order 顺序自己分泳道，产出「圆点 + 连线」需要的几何数据。 */
+/**
+ * 提交图：产出「圆点 + 连线」需要的几何数据。
+ *
+ * 一行 = 一份内容，不是一个提交：合并提交不占行，同内容的历史提交折成一行。
+ * 真正的行划分与泳道分配在 src/graph.js 里（纯函数，可单测）。
+ */
 async function buildGraph(repoRoot, refs, depth, trunkChain) {
-  const format = '%H%x1f%P%x1f%h%x1f%s%x1f%d'
+  const format = '%H%x1f%P%x1f%h%x1f%T%x1f%s%x1f%d'
   const res = await runGit(repoRoot, ['log', '--date-order', `-n${depth}`, `--format=${format}`, ...refs])
   if (!res.ok) return { nodes: [], laneCount: 0, error: res.err || 'git log 失败' }
 
-  const commits = []
-  for (const raw of res.out.split('\n')) {
-    if (raw.trim() === '') continue
-    const [full, parentText, short, subject, decoration] = raw.split('\u001f')
-    commits.push({
-      full,
-      short,
-      parents: String(parentText ?? '').split(' ').filter(Boolean),
-      subject: subject ?? '',
-      refs: parseRefs(decoration ?? ''),
-    })
-  }
-
-  // 主干 = base 的第一父链，永远占 0 号泳道；分支只允许用 ≥1 的泳道。
-  // 分支遇到主干上的提交时并进去（画一条并入线），而不是把主干挤到右边——
-  // 泳道序号决定颜色（client.js 的 LANE_COLORS），主干一跳道就会换色。
-  const trunk = trunkChain instanceof Set ? trunkChain : new Set()
-  const lanes = []
-  const nodes = []
-  const joins = new Map() // sha → 需要在这一行并入的泳道（在父提交那行画收线）
-  let laneCount = 0
-
-  /** 给非主干提交找泳道：0 号留给主干，从 1 号开始找空位。 */
-  const allocateBranchLane = (sha) => {
-    for (let index = 1; index < lanes.length; index += 1) {
-      if (lanes[index] === null) { lanes[index] = sha; return index }
+  const { rows, laneCount } = buildRows(parseCommits(res.out), trunkChain)
+  const nodes = rows.map((row) => {
+    // 行按最老的同内容提交定位（anchor），但对外展示与「从这里开新检出」
+    // 都用这一行里最新的那个提交（tip）—— 那才是这条线的尖端。
+    const tip = row.members[0]
+    return {
+      sha: tip?.sha ?? row.sha,
+      full: tip?.full ?? row.full,
+      anchor: row.full,
+      subject: tip?.subject ?? row.subject,
+      refs: row.refs,
+      parents: row.parents.map((parent) => parent.slice(0, 7)),
+      lane: row.lane,
+      above: row.above,
+      below: row.below,
+      used: row.used,
+      edges: row.edges,
+      incoming: row.incoming,
+      merge: row.join,
+      members: row.members,
     }
-    lanes.push(sha)
-    return lanes.length - 1
-  }
-
-  for (const commit of commits) {
-    // 这个提交的落点：已经有泳道在等它就复用，否则开一条（主干固定 0）
-    let lane = lanes.indexOf(commit.full)
-    if (lane === -1) {
-      if (trunk.has(commit.full) && lanes[0] == null) {
-        lane = 0
-        lanes[0] = commit.full
-      } else {
-        lane = allocateBranchLane(commit.full)
-      }
-    }
-    // 同一提交被多条泳道盯着：左边那条继续，其余在本行并入（画成 |/ 的收线）
-    const incoming = []
-    for (let index = lane + 1; index < lanes.length; index += 1) {
-      if (lanes[index] === commit.full) incoming.push(index)
-    }
-    const before = lanes.slice()
-    for (const index of incoming) lanes[index] = null
-
-    const edges = []
-    if (commit.parents.length === 0) {
-      lanes[lane] = null
-    } else {
-      const first = commit.parents[0]
-      const existing = lanes.indexOf(first)
-      if (existing !== -1 && existing !== lane) {
-        if (existing > lane) {
-          // 父提交在右边：本泳道接管它（主干不跳道），右边那条稍后在父提交那行并入
-          lanes[lane] = first
-          edges.push({ lane })
-          const set = joins.get(first) ?? new Set()
-          set.add(existing)
-          joins.set(first, set)
-        } else {
-          // 父提交在左边（多是主干）：本泳道到此为止，画一条斜线过去
-          lanes[lane] = null
-          edges.push({ lane: existing })
-        }
-      } else {
-        lanes[lane] = first
-        edges.push({ lane })
-      }
-      for (let index = 1; index < commit.parents.length; index++) {
-        const parent = commit.parents[index]
-        let target = lanes.indexOf(parent)
-        if (target === -1) {
-          if (trunk.has(parent) && lanes[0] == null) {
-            target = 0
-            lanes[0] = parent
-          } else {
-            target = allocateBranchLane(parent)
-          }
-        }
-        edges.push({ lane: target })
-      }
-    }
-    while (lanes.length > 0 && lanes[lanes.length - 1] === null) lanes.pop()
-    const after = lanes.slice()
-
-    const used = new Set([lane])
-    const width = Math.max(before.length, after.length)
-    for (let index = 0; index < width; index++) {
-      if (before[index] != null) used.add(index)
-      if (after[index] != null) used.add(index)
-    }
-    for (const edge of edges) used.add(edge.lane)
-    const usedList = [...used].sort((a, b) => a - b)
-    laneCount = Math.max(laneCount, usedList[usedList.length - 1] + 1)
-
-    const extraIncoming = [...(joins.get(commit.full) ?? [])].filter((item) => item !== lane)
-    joins.delete(commit.full)
-
-    nodes.push({
-      sha: commit.short,
-      full: commit.full,
-      subject: commit.subject,
-      refs: commit.refs,
-      parents: commit.parents.map((parent) => parent.slice(0, 7)),
-      lane,
-      above: before[lane] != null,
-      below: after[lane] != null,
-      used: usedList,
-      edges,
-      incoming: extraIncoming,
-      merge: commit.parents.length > 1,
-    })
-  }
+  })
   return { nodes, laneCount }
-}
-
-async function refExists(repoRoot, ref) {
-  const res = await runGit(repoRoot, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
-  return res.ok
-}
-
-/** 新建检出时可选的上游：本地分支 + 远端分支 + tag，最近的排前面。 */
-async function listRefs(repoRoot) {
-  // 注意：for-each-ref 不认 %x1f 这类转义，分隔符只能写字面量（真 tab）
-  const res = await runGit(repoRoot, [
-    'for-each-ref', '--format=%(refname:short)\t%(objectname:short)', '--sort=-committerdate',
-    'refs/heads', 'refs/remotes', 'refs/tags',
-  ])
-  if (!res.ok) return []
-  const refs = []
-  for (const line of res.out.split('\n')) {
-    if (line.trim() === '') continue
-    const [name, head] = line.split('\t')
-    if (!name || name.endsWith('/HEAD') || name === 'HEAD') continue
-    refs.push({ name, head: (head ?? '').trim() })
-    if (refs.length >= 40) break
-  }
-  return refs
-}
-
-function listInstances(checkoutPath) {
-  const runDir = path.join(checkoutPath, 'run')
-  let names = []
-  try {
-    names = fs.readdirSync(runDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && !RESERVED_RUN_DIRS.has(entry.name))
-      .filter((entry) => {
-        const dir = path.join(runDir, entry.name)
-        return fs.existsSync(path.join(dir, 'mods')) || fs.existsSync(path.join(dir, 'options.txt'))
-      })
-      .map((entry) => entry.name)
-  } catch { /* 没有 run/ */ }
-  const initialized = fs.existsSync(path.join(runDir, 'mods')) || fs.existsSync(path.join(runDir, 'options.txt'))
-  if (!fs.existsSync(runDir)) return { exists: false, names, note: '未建实例（run/ 未生成）' }
-  if (names.length > 0) return { exists: true, names, note: `默认 run/ + ${names.length} 个实例` }
-  return { exists: true, names, note: initialized ? '默认实例 run/' : 'run/ 未初始化（缺 mods/）' }
-}
-
-function newestJar(checkoutPath) {
-  const libs = path.join(checkoutPath, 'build', 'libs')
-  try {
-    const jars = fs.readdirSync(libs)
-      .filter((file) => file.toLowerCase().endsWith('.jar') && !/-sources|-javadoc/iu.test(file))
-    if (jars.length === 0) return null
-    let latest = 0
-    for (const jar of jars) {
-      try {
-        latest = Math.max(latest, fs.statSync(path.join(libs, jar)).mtimeMs)
-      } catch { /* 忽略 */ }
-    }
-    return { count: jars.length, latest: latest === 0 ? null : new Date(latest).toISOString() }
-  } catch {
-    return null
-  }
 }
 
 // ─────────────────────────────────────────────────────────────── 状态扫描
 
-/**
- * 真正待合入的提交数：`git cherry` 按 patch-id 判等价 —— 已经在 base 里有等价补丁的
- * 提交不算，`--no-ff` 同步产生的合并提交也不计（git cherry 本身跳过 merge）。
- * 返回 null 表示判定失败，调用方退回用提交条数。
- */
-async function pendingCommitCount(dir, base, head) {
-  const res = await runGit(dir, ['cherry', base, head])
-  if (!res.ok) return null
-  return res.out.split('\n').filter((line) => line.startsWith('+')).length
-}
-
-async function checkoutState(entry, base, sessionCwd, primaryPath) {  const dir = entry.path
-  const name = path.basename(dir)
+async function checkoutState(entry, base, sessionCwd, primaryPath, layout) {
+  const dir = entry.path
+  const summary = await checkoutSummary(dir, base)
   const out = {
-    name,
+    name: path.basename(dir),
     path: dir,
     primary: false,
     branch: entry.branch || '(detached)',
-    head: '',
-    headFull: entry.head,
-    subject: '',
-    when: '',
-    ahead: 0,
-    aheadRaw: 0,
-    behind: 0,
-    committed: { files: 0, added: 0, deleted: 0, net: 0 },
-    dirty: { files: 0, added: 0, deleted: 0, net: 0, untracked: 0 },
-    instances: { exists: false, names: [], note: '未建实例（run/ 未生成）' },
-    jar: null,
+    head: summary.head,
+    headFull: summary.headFull || entry.head,
+    subject: summary.subject,
+    when: summary.when,
+    ahead: summary.ahead,
+    behind: summary.behind,
+    aheadCommits: summary.aheadCommits,
+    behindCommits: summary.behindCommits,
+    committed: summary.committed,
+    dirty: summary.dirty,
+    instances: null,
+    artifact: null,
     current: false,
   }
 
-  const log = await runGit(dir, ['log', '-1', '--format=%h%x00%ad%x00%s', '--date=format:%m-%d %H:%M'])
-  if (log.ok && log.out.trim() !== '') {
-    const [short, when, subject] = log.out.replace(/\n$/u, '').split('\u0000')
-    out.head = short ?? ''
-    out.when = when ?? ''
-    out.subject = subject ?? ''
+  const profile = layout?.profile
+  if (profile) {
+    out.instances = profile.instances(dir)
+    out.artifact = profile.artifact(dir)
   }
-
-  if (out.headFull && base) {
-    const lr = await runGit(dir, ['rev-list', '--left-right', '--count', `${base}...${out.headFull}`])
-    if (lr.ok) {
-      const m = /^(\d+)\s+(\d+)$/u.exec(lr.out.trim())
-      if (m) {
-        out.behind = Number(m[1])
-        out.aheadRaw = Number(m[2])
-        // 领先只算「真正待合入的改动」：同步用的 --no-ff 合并提交、
-        // 以及已经用别的 sha 进到 base 的等价补丁都不算 —— 否则会出现
-        // 「领先 1、点合并进去却什么都没有」。
-        const pending = await pendingCommitCount(dir, base, out.headFull)
-        out.ahead = pending === null ? out.aheadRaw : pending
-      }
-    }
-    if (out.ahead > 0) {
-      const ds = await runGit(dir, ['diff', '--shortstat', `${base}...${out.headFull}`])
-      if (ds.ok) out.committed = parseShortstat(ds.out)
-    }
-  }
-
-  // -uall：把未跟踪目录拆成文件，才能数它们的行数；只报目录名的话永远只知道「有 1 个未跟踪」
-  const status = await runGit(dir, ['status', '--porcelain', '-uall'])
-  if (status.ok) {
-    const lines = status.out.split('\n').filter((line) => line !== '')
-    const untrackedPaths = lines
-      .filter((line) => line.startsWith('?? '))
-      .map((line) => line.slice(3).trim().replace(/^"|"$/gu, ''))
-    const tracked = lines.length - untrackedPaths.length
-    const dirty = { files: 0, added: 0, deleted: 0, net: 0, untracked: untrackedPaths.length, newAdded: 0, newSkipped: 0 }
-    if (tracked > 0) {
-      const ds = await runGit(dir, ['diff', 'HEAD', '--shortstat'])
-      const stat = ds.ok ? parseShortstat(ds.out) : { files: 0, added: 0, deleted: 0, net: 0 }
-      dirty.files = stat.files === 0 ? tracked : stat.files
-      dirty.added = stat.added
-      dirty.deleted = stat.deleted
-      dirty.net = stat.net
-    }
-    // 新增文件的行数也算进「未提交」：它们是成品的一部分，只报个数等于看不见工作量
-    let scanned = 0
-    for (const rel of untrackedPaths) {
-      if (scanned >= 400) { dirty.newSkipped = untrackedPaths.length - scanned; break }
-      scanned += 1
-      const counted = countFileLines(path.join(dir, rel))
-      if (counted !== null) dirty.newAdded += counted
-    }
-    out.dirty = dirty
-  }
-
-  out.instances = listInstances(dir)
-  out.jar = newestJar(dir)
-  out.design = designDrift(primaryPath, dir)
-  out.shared = SHARED_LINKS.map((name) => ({
+  out.design = designDrift(primaryPath, dir, layout)
+  out.shared = (layout?.profile?.sharedDirs ?? []).map((name) => ({
     name,
     linked: isJunction(path.join(dir, name)),
     present: fs.existsSync(path.join(dir, name)),
@@ -430,33 +187,18 @@ async function checkoutState(entry, base, sessionCwd, primaryPath) {  const dir 
   return out
 }
 
-/** 递归列出目录下的文件（相对路径，正斜杠）。 */
-function listFilesDeep(dir) {
-  const out = []
-  const walk = (abs, rel) => {
-    let entries = []
-    try { entries = fs.readdirSync(abs, { withFileTypes: true }) } catch { return }
-    for (const entry of entries) {
-      const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`
-      if (entry.isDirectory()) walk(path.join(abs, entry.name), childRel)
-      else out.push(childRel)
-    }
-  }
-  walk(dir, '')
-  return out
-}
-
 /** 这个检出的 design/ 和主检出那份差多少：每个检出各改各的，差异要看得见。 */
-function designDrift(primaryPath, checkoutPath) {
+function designDrift(primaryPath, checkoutPath, layout) {
+  const docs = layout?.privateDocs ?? DEFAULT_PRIVATE_DOCS
   const info = { present: false, files: 0, pending: 0, storeFiles: 0, source: 'primary' }
-  const local = path.join(checkoutPath, 'design')
+  const local = path.join(checkoutPath, docs)
   info.present = fs.existsSync(local)
   if (info.present) {
     try {
       info.files = listFilesDeep(local).length
     } catch { /* 读不了就当 0 */ }
   }
-  const source = primaryPath ? path.join(primaryPath, 'design') : null
+  const source = primaryPath ? path.join(primaryPath, docs) : null
   if (!source || !fs.existsSync(source)) return info
   let sourceFiles = []
   try { sourceFiles = listFilesDeep(source) } catch { sourceFiles = [] }
@@ -475,36 +217,6 @@ function isJunction(dirPath) {
     return fs.lstatSync(dirPath).isSymbolicLink()
   } catch {
     return false
-  }
-}
-
-/** 未跟踪文件没有 diff 可用，只能自己数行；二进制 / 超大文件只记个数，不数行。 */
-function countFileLines(file) {
-  let fd = null
-  try {
-    const stat = fs.statSync(file)
-    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return null
-    if (stat.size === 0) return 0
-    fd = fs.openSync(file, 'r')
-    const chunk = Buffer.alloc(256 * 1024)
-    let lines = 0
-    let last = 10
-    let head = true
-    for (;;) {
-      const read = fs.readSync(fd, chunk, 0, chunk.length, null)
-      if (read <= 0) break
-      for (let i = 0; i < read; i += 1) {
-        if (head && i < 8192 && chunk[i] === 0) return null // 二进制
-        if (chunk[i] === 10) lines += 1
-      }
-      head = false
-      last = chunk[read - 1]
-    }
-    return last === 10 ? lines : lines + 1
-  } catch {
-    return null
-  } finally {
-    if (fd !== null) { try { fs.closeSync(fd) } catch { /* 忽略 */ } }
   }
 }
 
@@ -530,6 +242,7 @@ async function buildState(ctx, config, sessionId, cache) {
   const payload = {
     session: { id: sessionId ?? null, cwd: sessionCwd ?? null, live: agent !== undefined },
     repo: { root: repoRoot, base: null, baseHead: null },
+    kind: 'generic',
     checkouts: [],
     graph: { nodes: [], laneCount: 0 },
     refs: [],
@@ -542,6 +255,8 @@ async function buildState(ctx, config, sessionId, cache) {
   }
 
   const cacheKey = repoRoot.toLowerCase()
+  const layout = resolveLayout(repoRoot, config)
+  payload.kind = layout.profile.id
   const cached = cache.get(cacheKey)
   if (cached && cached.epoch === stateEpoch && Date.now() - cached.at < CACHE_MS) {
     payload.repo = cached.repo
@@ -550,7 +265,7 @@ async function buildState(ctx, config, sessionId, cache) {
     payload.refs = cached.refs ?? []
     payload.launches = describeLaunches()
     payload.design = cached.repo?.primary
-      ? { path: designStoreDir(cached.repo.primary), commits: designLog(cached.repo.primary) }
+      ? { path: designStoreDir(cached.repo.primary, layout.storeDir), commits: designLog(cached.repo.primary, 40, layout) }
       : null
     payload.scannedAt = cached.scannedAt
     // 每次都要按新的会话目录重算「当前」标记
@@ -583,7 +298,7 @@ async function buildState(ctx, config, sessionId, cache) {
   const names = entries[0] ? readNames(path.join(path.dirname(entries[0].path), '_worktrees')) : {}
   payload.checkouts = await Promise.all(
     entries.map(async (entry) => {
-      const item = await checkoutState(entry, baseOk ? base : null, sessionCwd, entries[0]?.path ?? null)
+      const item = await checkoutState(entry, baseOk ? base : null, sessionCwd, entries[0]?.path ?? null, layout)
       item.primary = entry.primary === true
       // name 只用于显示：有中文显示名就用它，注册名另放 id
       item.id = path.basename(item.path)
@@ -595,7 +310,7 @@ async function buildState(ctx, config, sessionId, cache) {
   payload.refs = await listRefs(repoRoot)
   payload.launches = describeLaunches()
   payload.design = entries[0]
-    ? { path: designStoreDir(entries[0].path), commits: designLog(entries[0].path) }
+    ? { path: designStoreDir(entries[0].path, layout.storeDir), commits: designLog(entries[0].path, 40, layout) }
     : null
 
   // 提交图的引用：基线 + 每个检出所在分支（同一分支只画一次）
@@ -639,256 +354,17 @@ async function enterCheckout(ctx, sessionId, targetPath) {
   return { cwd }
 }
 
-/** 列出这些路径下「被忽略、因而 git checkout 不出来」的文件（相对路径，正斜杠）。 */
-function listIgnoredFiles(repoRoot, scopes) {
-  const res = execFileSync('git', [
-    '-C', repoRoot, 'ls-files', '-o', '-i', '--exclude-standard', '-z', '--', ...scopes,
-  ], { windowsHide: true, maxBuffer: 16 * 1024 * 1024 })
-  return String(res).split('\u0000').filter((item) => item !== '')
-}
-
-// 资料目录：里面有多个嵌套 git 仓库、还有 318 个超过 240 字符的路径，塞不进 git 库，
-// 每个检出都复制 232 MB 也不划算。用目录联接共享主检出那一份（只读用途）。
-const SHARED_LINKS = ['Deprecated&References']
-
-// ─────────────────────────────────────────────────────────────── design 库
-//
-// design/ 被 .gitignore 排除，代码分支合并不了它。所以单独维护一个内层 git 仓库
-// `<主检出>/.design-store`（分支 design）：代码合并时，把那个检出的 design/ 写成
-// 库里的一次提交——这样 design 也有自己的提交历史，面板里能切过去看。
-
-const DESIGN_STORE_NAME = '.design-store'
-
-function designStoreDir(primaryPath) {
-  return path.join(primaryPath, DESIGN_STORE_NAME)
-}
-
-function storeGit(cwd, args) {
-  try {
-    return execFileSync('git', ['-C', cwd, ...args], { windowsHide: true, maxBuffer: 32 * 1024 * 1024 }).toString()
-  } catch {
-    return ''
-  }
-}
-
-/** 建库（如果还没有）并让外层忽略它（.git/info/exclude，本地文件，不进版本库）。 */
-function ensureDesignStore(primaryPath) {
-  const store = designStoreDir(primaryPath)
-  if (!fs.existsSync(path.join(store, '.git'))) {
-    fs.mkdirSync(store, { recursive: true })
-    storeGit(store, ['init', '-b', 'design'])
-  }
-  try {
-    const file = path.join(primaryPath, '.git', 'info', 'exclude')
-    const body = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
-    if (!body.split('\n').some((line) => line.trim() === `${DESIGN_STORE_NAME}/`)) {
-      fs.writeFileSync(file, `${body}${body.endsWith('\n') || body === '' ? '' : '\n'}${DESIGN_STORE_NAME}/\n`, 'utf8')
-    }
-  } catch { /* 忽略不了也不致命 */ }
-  return store
-}
-
-/** 把某个来源的 design/ 写进设计库并提交；有变化才提交，返回是否产生了提交。 */
-function commitDesignToStore(primaryPath, sourceRoot, message) {
-  const store = ensureDesignStore(primaryPath)
-  const source = path.join(sourceRoot, 'design')
-  const files = fs.existsSync(source) ? listFilesDeep(source) : []
-  const keep = new Set(files)
-  const storeDesign = path.join(store, 'design')
-  for (const rel of listFilesDeep(storeDesign)) {
-    if (keep.has(rel)) continue
-    try { fs.rmSync(path.join(storeDesign, rel), { force: true }) } catch { /* 忽略 */ }
-  }
-  for (const rel of files) {
-    const from = path.join(source, rel)
-    const to = path.join(storeDesign, rel)
-    try {
-      fs.mkdirSync(path.dirname(to), { recursive: true })
-      let same = false
-      try {
-        same = fs.statSync(from).size === fs.statSync(to).size
-          && fs.readFileSync(from).equals(fs.readFileSync(to))
-      } catch { same = false }
-      if (!same) fs.copyFileSync(from, to)
-    } catch { /* 单个文件失败不影响整体 */ }
-  }
-  storeGit(store, ['add', '-A'])
-  if (storeGit(store, ['status', '--porcelain']).trim() === '') {
-    return { files: files.length, committed: false }
-  }
-  storeGit(store, [
-    '-c', 'user.name=worktree-board', '-c', 'user.email=board@local',
-    'commit', '-q', '-m', message,
-  ])
-  return { files: files.length, committed: true }
-}
-
-/** 读设计库 HEAD 里 design/ 下的文件内容（作为三方合并的 base）。 */
-function storeDesignBase(primaryPath) {
-  const store = designStoreDir(primaryPath)
-  const base = new Map()
-  if (!fs.existsSync(path.join(store, '.git'))) return base
-  const list = storeGit(store, ['ls-tree', '-r', '--name-only', 'HEAD', '--', 'design/'])
-    .split('\n').filter((line) => line !== '')
-  for (const item of list) {
-    const rel = item.replace(/^design\//u, '')
-    const body = storeGit(store, ['show', `HEAD:${item}`])
-    base.set(rel, body)
-  }
-  return base
-}
-
-function readTree(root) {
-  const dir = path.join(root, 'design')
-  const map = new Map()
-  if (!fs.existsSync(dir)) return map
-  for (const rel of listFilesDeep(dir)) {
-    try { map.set(rel, fs.readFileSync(path.join(dir, rel), 'utf8')) } catch { /* 跳过 */ }
-  }
-  return map
-}
+// 私有文档库、资料目录联接都搬去了 src/design-store.js —— 那套机制与 Minecraft 无关，
+// 任何「有一份 git 合并不了的私有文档」的仓库都能用。
 
 /**
- * design 的三方合并计划：base = 设计库 HEAD（上次合并后的状态），
- * ours = 主检出的 design/，theirs = 被合并检出的 design/。
- * 双方都改过同一文件 ⇒ 冲突，交给人处理（和代码合并一样先拦下来）。
+ * 新检出要铺的种子。
+ *
+ * 构建缓存（MC 的 .gradle + build/neoForm）不从提交里来 —— 缺了它新检出会直接失败。
+ * 私有文档目录同样不在提交里，从主检出铺一份过去。
+ * 体积大的资料目录用目录联接共享，不复制。
  */
-function designMergePlan(primaryPath, sourcePath) {
-  const base = storeDesignBase(primaryPath)
-  const ours = readTree(primaryPath)
-  const theirs = readTree(sourcePath)
-  const rels = new Set([...base.keys(), ...ours.keys(), ...theirs.keys()])
-  const plan = { update: [], remove: [], conflict: [], unchanged: 0, theirsFiles: theirs.size, oursFiles: ours.size }
-  for (const rel of rels) {
-    const b = base.has(rel) ? base.get(rel) : null
-    const o = ours.has(rel) ? ours.get(rel) : null
-    const t = theirs.has(rel) ? theirs.get(rel) : null
-    if (o === t) continue
-    if (b === o) { // 主检出没动过 → 直接取 theirs（包括删除）
-      if (t === null) plan.remove.push(rel)
-      else plan.update.push(rel)
-      continue
-    }
-    if (b === t) { plan.unchanged += 1; continue } // 源检出没动过 → 保留主检出
-    plan.conflict.push(rel)
-  }
-  return plan
-}
-
-/** 执行合并计划：把 theirs 的改动落进主检出。 */
-function applyDesignPlan(primaryPath, sourcePath, plan) {
-  let applied = 0
-  for (const rel of plan.update) {
-    const from = path.join(sourcePath, 'design', rel)
-    const to = path.join(primaryPath, 'design', rel)
-    try {
-      fs.mkdirSync(path.dirname(to), { recursive: true })
-      fs.copyFileSync(from, to)
-      applied += 1
-    } catch { /* 单个失败不影响其它 */ }
-  }
-  for (const rel of plan.remove) {
-    try { fs.rmSync(path.join(primaryPath, 'design', rel), { force: true }); applied += 1 } catch { /* 忽略 */ }
-  }
-  return applied
-}
-
-/** 设计库的提交历史（新→旧），给面板画第二张图用。 */
-function designLog(primaryPath, limit = 40) {
-  const store = designStoreDir(primaryPath)
-  if (!fs.existsSync(path.join(store, '.git'))) return []
-  const out = storeGit(store, ['log', `-${limit}`, '--date=format:%m-%d %H:%M', '--format=%h%x00%ad%x00%s'])
-  return out.split('\n').filter((line) => line !== '').map((line) => {
-    const [sha, when, subject] = line.split('\u0000')
-    return { sha: sha ?? '', when: when ?? '', subject: subject ?? '' }
-  })
-}
-
-/** 资料目录用目录联接共享主检出那一份（不复制、不占空间、不会被合并碰到）。 */
-function linkSharedDir(sourceDir, targetDir, name) {
-  const source = path.join(sourceDir, name)
-  if (!fs.existsSync(source)) return false
-  const dest = path.join(targetDir, name)
-  try {
-    if (fs.existsSync(dest)) return false
-    // 走 PowerShell 而不是 cmd：路径里的 & 和空格在单引号里最安全
-    execFileSync('powershell.exe', [
-      '-NoProfile', '-NonInteractive', '-Command',
-      `New-Item -ItemType Junction -Path '${dest.replace(/'/gu, "''")}' -Target '${source.replace(/'/gu, "''")}' | Out-Null`,
-    ], { windowsHide: true, stdio: 'ignore' })
-    return true
-  } catch {
-    return false
-  }
-}
-
-/** 拆除联接：只删链接本身，绝不跟进目标目录（用 rmdir，对普通目录会失败而不是递归删）。 */
-function unlinkSharedDir(dirPath) {
-  try {
-    fs.lstatSync(dirPath)
-  } catch {
-    return true // 都不存在了，算是干净
-  }
-  try {
-    execFileSync('cmd', ['/c', 'rmdir', dirPath], { windowsHide: true, stdio: 'ignore' })
-  } catch { /* 不是联接（普通目录会被拒绝）或正被占用 */ }
-  return !fs.existsSync(dirPath)
-}
-
-/** 把 source 检出的 design/ 里与 target 不同的文件覆盖过去（合并时用）。 */
-function copyDesignTree(sourceRoot, targetRoot) {
-  const from = path.join(sourceRoot, 'design')
-  if (!fs.existsSync(from)) return 0
-  let copied = 0
-  for (const rel of listFilesDeep(from)) {
-    const src = path.join(from, rel)
-    const dest = path.join(targetRoot, 'design', rel)
-    try {
-      fs.mkdirSync(path.dirname(dest), { recursive: true })
-      let same = false
-      try {
-        same = fs.statSync(dest).size === fs.statSync(src).size
-          && fs.readFileSync(dest).equals(fs.readFileSync(src))
-      } catch { same = false }
-      if (!same) { fs.copyFileSync(src, dest); copied += 1 }
-    } catch { /* 单个文件失败不影响整体 */ }
-  }
-  return copied
-}
-
-/** 把主检出的 design/ 铺到某个检出里（每个检出各有一份，之后各自读写）。 */
-function copyDesignFromPrimary(primaryPath, targetPath) {
-  const source = path.join(primaryPath, 'design')
-  if (!fs.existsSync(source)) return 0
-  const dest = path.join(targetPath, 'design')
-  const countTree = (dir) => {
-    let total = 0
-    const walk = (abs) => {
-      let entries = []
-      try { entries = fs.readdirSync(abs, { withFileTypes: true }) } catch { return }
-      for (const entry of entries) {
-        if (entry.isDirectory()) walk(path.join(abs, entry.name))
-        else total += 1
-      }
-    }
-    walk(dir)
-    return total
-  }
-  try {
-    fs.mkdirSync(dest, { recursive: true })
-    try {
-      execFileSync('robocopy', [source, dest, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP'], { windowsHide: true })
-    } catch (error) {
-      if (Number(error?.status) >= 8) throw error // robocopy 0-7 都算成功
-    }
-    return countTree(source)
-  } catch {
-    return 0
-  }
-}
-
-/** 从主检出复制构建种子（.gradle + build/neoForm），否则新检出会在 NeoForm 上 NPE。 */
-function seedCheckout(primaryPath, targetPath) {
+function seedCheckout(primaryPath, targetPath, layout) {
   const copy = (relative) => {
     const source = path.join(primaryPath, relative)
     if (!fs.existsSync(source)) return
@@ -901,80 +377,16 @@ function seedCheckout(primaryPath, targetPath) {
       if (Number(error?.status) >= 8) throw new Error(`种子复制失败（${relative}）：robocopy ${error.status}`)
     }
   }
-  copy('.gradle')
-  copy(path.join('build', 'neoForm'))
+  for (const relative of layout?.profile?.seedDirs ?? []) copy(relative)
 
-  // design/、AGENTS.md：提交里没有（从提交复制永远拿不到），从内层 design 库铺一份过去
-  const seeded = copyDesignFromPrimary(primaryPath, targetPath)
-  // Deprecated&References 这类资料目录用目录联接共享，不复制
-  for (const name of SHARED_LINKS) linkSharedDir(primaryPath, targetPath, name)
+  const seeded = copyDesignFromPrimary(primaryPath, targetPath, layout?.privateDocs ?? DEFAULT_PRIVATE_DOCS)
+  for (const name of layout?.profile?.sharedDirs ?? []) linkSharedDir(primaryPath, targetPath, name)
   return seeded
 }
 
 // ─────────────────────────────────────────────────────────────── 检出名//
-// 目录名和分支名要同时满足 git 和 Windows 的规矩（git ref 不许空格、: ? * \ 等），
-// 而人想用中文起名。所以拆成两层：
-//   显示名（随便写，中文、空格都行）→ 只存在 _worktrees/.names.json 里，面板显示用；
-//   注册名（wt-3f2a1c 这种 ASCII slug + 哈希）→ 真正的目录名和 agent/<注册名> 分支。
-
-const DISPLAY_MAX = 40
-
-function namesFile(baseDir) {
-  return path.join(baseDir, '.names.json')
-}
-
-function readNames(baseDir) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(namesFile(baseDir), 'utf8'))
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
-  } catch {
-    return {}
-  }
-}
-
-function writeNames(baseDir, map) {
-  try {
-    fs.writeFileSync(namesFile(baseDir), `${JSON.stringify(map, null, 2)}\n`, 'utf8')
-  } catch { /* 只是个标签，写不进去不影响检出 */ }
-}
-
-function nameKey(dir) {
-  return path.resolve(dir).toLowerCase()
-}
-
-/** 检出显示名：登记过中文名就用中文，否则退回目录名。 */
-function displayForPath(checkoutPath) {
-  const dir = path.resolve(checkoutPath)
-  const names = readNames(path.dirname(dir))
-  const display = names[nameKey(dir)]
-  return typeof display === 'string' && display !== '' ? display : path.basename(dir)
-}
-
-/** 显示名：给人看的，只要不是控制字符、不含路径分隔符就行。 */
-function displayNameOf(raw) {
-  const value = String(raw ?? '').trim().replace(/\s+/gu, ' ')
-  if (value === '') return ''
-  const length = [...value].length
-  if (length > DISPLAY_MAX) throw new Error(`显示名最多 ${DISPLAY_MAX} 个字（现在 ${length} 个）`)
-  if (/[\u0000-\u001f\u007f]/u.test(value)) throw new Error('显示名里不能有控制字符')
-  if (/[\\/]/u.test(value)) throw new Error('显示名里不能有 / 或 \\')
-  return value
-}
-
-/** 注册名：显示名里的 ASCII 部分当可读前缀，剩下的用哈希区分，保证过 git 的 ref 校验。 */
-function checkoutIdFor(display, baseDir) {
-  const slug = String(display).toLowerCase()
-    .replace(/[^a-z0-9]+/gu, '-')
-    .replace(/^-+|-+$/gu, '')
-    .slice(0, 18) || 'wt'
-  for (let size = 6; size <= 12; size += 2) {
-    const hash = crypto.createHash('sha1').update(String(display)).digest('hex').slice(0, size)
-    const id = `${slug}-${hash}`
-    if (!fs.existsSync(path.join(baseDir, id))
-      && !fs.existsSync(path.join(baseDir, `${id}.lock`))) return id
-  }
-  return `${slug}-${Date.now().toString(36)}`
-}
+// 显示名 / 注册名两层的规矩在 src/names.js：目录名和分支名要同时满足 git 和
+// Windows 的规矩（git ref 不许空格、: ? * \ 等），而人想用中文起名。
 
 async function createCheckout(ctx, sessionId, name, from, config) {
   const agent = ctx.agents.get(sessionId)
@@ -1011,8 +423,8 @@ async function createCheckout(ctx, sessionId, name, from, config) {
   names[nameKey(targetPath)] = label
   writeNames(baseDir, names)
 
-  // 主检出的 design/ 直接铺一份过去（每个检出之后各自读写）
-  const seededIgnored = seedCheckout(primary.path, targetPath)
+  // 私有文档直接铺一份过去（每个检出之后各自读写）
+  const seededIgnored = seedCheckout(primary.path, targetPath, resolveLayout(repoRoot, config))
   const entered = await ctx.workingDirectory.set(agent, targetPath)
   return {
     path: targetPath, id, display: label, branch, cwd: entered,
@@ -1023,28 +435,6 @@ async function createCheckout(ctx, sessionId, name, from, config) {
 // ─────────────────────────────────────────────────────────────── 合并
 
 const DEFAULT_IGNORED = ['design', 'docs', 'TASKS.md']
-
-function samePath(a, b) {
-  return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
-}
-
-/** 冲突预演：git merge-tree 只算不写，不动任何工作树。 */
-async function conflictFiles(repoRoot, targetBranch, sourceBranch) {
-  const res = await runGit(repoRoot, ['merge-tree', '--write-tree', targetBranch, sourceBranch])
-  if (res.ok) return []
-  const files = []
-  for (const line of res.out.split('\n')) {
-    const text = line.trim()
-    // 两种形状：
-    //   CONFLICT (content): Merge conflict in <path>
-    //   CONFLICT (modify/delete): <path> deleted in main and modified in agent/x.  Version ...
-    const modify = /CONFLICT \([^)]*\):\s+(.+?)\s+(?:deleted|modified|added|renamed)\s+in\s+/u.exec(text)
-    const merge = /CONFLICT \([^)]*\):\s+Merge conflict in (.+?)\s*$/u.exec(text)
-    if (modify) files.push(modify[1].trim())
-    else if (merge) files.push(merge[1].trim())
-  }
-  return [...new Set(files)]
-}
 
 /**
  * 被 .gitignore 排掉的文件（design/、docs/ 这类）git 合并不了：
@@ -1076,92 +466,6 @@ function ignoredDrift(sourceDir, targetDir, configured) {
   return changed
 }
 
-/** Windows 上目录删不掉，多半是有 java 进程在里面跑（IDEA 起的游戏、手敲的 gradlew）。
- *  命令行里带这个检出路径的 java/javaw 都算占用者，丢弃前先收掉。 */
-function killCheckoutHolders(checkoutPath) {
-  const raw = String(checkoutPath)
-  // git 的 worktree 路径是正斜杠，进程命令行里多是反斜杠：两种都得比，
-  // 且大小写不敏感（Windows 路径大小写无所谓）。
-  const needles = [...new Set([raw, raw.replace(/\\/gu, '/'), raw.replace(/\//gu, '\\')])]
-    .filter((value) => value !== '')
-  if (needles.length === 0) return 0
-  const quote = (value) => `'${value.replace(/'/gu, "''")}'`
-  const script = [
-    `$needles = @(${needles.map(quote).join(', ')})`,
-    "$targets = @('java.exe', 'javaw.exe')",
-    'function Hit($cl) {',
-    '  foreach ($n in $needles) {',
-    '    if ($cl.IndexOf($n, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }',
-    '  }',
-    '  return $false',
-    '}',
-    'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {',
-    '  $targets -contains $_.Name -and $_.CommandLine -and (Hit $_.CommandLine)',
-    '} | ForEach-Object { $_.ProcessId }',
-  ].join('\n')
-  let out = ''
-  try {
-    out = String(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      windowsHide: true, timeout: 20000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }) ?? '')
-  } catch {
-    return 0
-  }
-  const pids = out
-    .split(/\r?\n/u)
-    .map((line) => Number(line.trim()))
-    .filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid)
-  let killed = 0
-  for (const pid of pids) {
-    try {
-      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
-      killed += 1
-    } catch { /* 已经退了 */ }
-  }
-  if (killed > 0) {
-    // 进程刚退出，句柄还要一小会儿才松手
-    try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400) } catch { /* 忽略 */ }
-  }
-  return killed
-}
-
-function listRemaining(dir, limit) {
-  const out = []
-  const walk = (abs, rel) => {
-    if (out.length >= limit) return
-    let entries = []
-    try { entries = fs.readdirSync(abs, { withFileTypes: true }) } catch { return }
-    for (const entry of entries) {
-      if (out.length >= limit) return
-      const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`
-      if (entry.isDirectory()) { walk(path.join(abs, entry.name), childRel); continue }
-      out.push(childRel)
-    }
-  }
-  walk(dir, '')
-  return out
-}
-
-function clearReadonly(dir) {
-  let entries = []
-  try { entries = fs.readdirSync(dir, { withFileTypes: true, recursive: true }) } catch { return }
-  for (const entry of entries) {
-    if (!entry.isFile()) continue
-    try { fs.chmodSync(path.join(entry.parentPath ?? entry.path, entry.name), 0o666) } catch { /* 尽力 */ }
-  }
-}
-
-/** 删目录要重试：占用往往只是进程正在退，几百毫秒后就松手了。 */
-function removeDirNow(dir) {
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 }) } catch { /* 下一轮 */ }
-    if (!fs.existsSync(dir)) return { gone: true, leftover: [] }
-    clearReadonly(dir)
-    try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250) } catch { /* 忽略 */ }
-  }
-  return { gone: !fs.existsSync(dir), leftover: listRemaining(dir, 5) }
-}
-
 /** 丢弃一个检出前，先把「会丢什么」摆清楚。 */
 async function discardPreview(sourcePath) {
   const repoRoot = await findRepo(sourcePath)
@@ -1185,7 +489,7 @@ async function discardPreview(sourcePath) {
   }
 }
 
-async function discardCheckout(ctx, sessionId, sourcePath) {
+async function discardCheckout(ctx, sessionId, sourcePath, config) {
   const repoRoot = await findRepo(sourcePath)
   if (repoRoot === null) throw new Error(`不是 git 检出：${sourcePath}`)
   const entries = await listWorktrees(repoRoot)
@@ -1193,6 +497,7 @@ async function discardCheckout(ctx, sessionId, sourcePath) {
   const entry = entries.find((item) => samePath(item.path, sourcePath))
   if (!entry) throw new Error('不在本仓库的检出列表里')
   if (target && samePath(target.path, entry.path)) throw new Error('主检出不能丢弃')
+  const layout = resolveLayout(repoRoot, config)
 
   // 会话自己的 cwd 就在这个检出里时，先把它挪回主检出：
   // Windows 删不掉正在被当作工作目录的文件夹，否则必然 Permission denied。
@@ -1212,16 +517,13 @@ async function discardCheckout(ctx, sessionId, sourcePath) {
     }
   } catch { /* 挪不动就继续，删目录会失败但会如实报告 */ }
 
-  const running = launched.get(entry.path.toLowerCase())
-  if (running && processAlive(running.pid)) {
-    try { execFileSync('taskkill', ['/PID', String(running.pid), '/T', '/F'], { windowsHide: true }) } catch { /* 已退 */ }
-    launched.delete(entry.path.toLowerCase())
-  }
+  // 面板自己起的客户端先收掉
+  killLaunch(entry.path)
   // 不是面板起的占用者（IDEA 里跑的游戏、手敲的 gradlew）也要收，否则删目录会 Permission denied
   const killed = killCheckoutHolders(entry.path)
 
   // 先拆掉指向主检出的目录联接，绝不能让删除操作顺着链接走；拆不掉就停手，宁可不删
-  for (const name of SHARED_LINKS) {
+  for (const name of layout.profile.sharedDirs) {
     const link = path.join(entry.path, name)
     if (!fs.existsSync(link)) continue
     if (!unlinkSharedDir(link)) {
@@ -1268,7 +570,25 @@ async function discardCheckout(ctx, sessionId, sourcePath) {
   return { path: entry.path, name: displayForPath(entry.path), branch: entry.branch, branchDeleted, warning, killed, movedOut, dirGone: !fs.existsSync(entry.path) }
 }
 
-async function mergeCheckouts(ctx, sessionId, sourcePath, config) {
+/**
+ * 合并策略。区别只在「历史长什么样」，合进去的内容是同一份：
+ *   ff     目标快进到源 —— 不产生新提交；前提是目标已经是源的祖先
+ *   merge  生成一个合并提交 —— 历史里看得见这次合并
+ *   rebase 把源的提交重放到目标上再快进 —— 历史变直，代价是源分支被改写
+ */
+/**
+ * 合并策略的判断住在 src/merge.js（纯函数，可单测）——
+ * 面板点亮哪一格、AI 工具放不放手，用的是同一份判断。
+ */
+
+/** 请求里带的合并方式；没带或不认识就用 merge（保留合并点）。 */
+function mergeStrategyOf(payload) {
+  const value = String(payload?.strategy ?? '').trim()
+  return MERGE_STRATEGIES.includes(value) ? value : 'merge'
+}
+
+async function mergeCheckouts(ctx, sessionId, sourcePath, config, strategy = 'merge') {
+  const mode = MERGE_STRATEGIES.includes(strategy) ? strategy : 'merge'
   const repoRoot = await findRepo(sourcePath)
   if (repoRoot === null) throw new Error(`不是 git 检出：${sourcePath}`)
   const entries = await listWorktrees(repoRoot)
@@ -1286,24 +606,69 @@ async function mergeCheckouts(ctx, sessionId, sourcePath, config) {
   const commits = Number(countRes.out.trim() || 0)
   if (commits === 0) throw new Error(`分支 ${source.branch} 没有超出 ${target.branch} 的提交，没有可合并的内容`)
 
-  const conflicts = await conflictFiles(repoRoot, target.branch, source.branch)
-  if (conflicts.length > 0) {
-    const error = new Error(`冲突预演未通过（${conflicts.length} 个文件），没有执行合并：${conflicts.slice(0, 6).join('、')}`)
-    error.conflicts = conflicts
-    throw error
-  }
+  // 这次合并会带过去多少真实内容（提交条数在这里已经没有意义）
+  const diff = await runGit(repoRoot, ['diff', '--shortstat', `${target.branch}...${source.branch}`])
+  const files = parseShortstat(diff.out)
 
   // design 的三方合并要先算：双方都改过同一文件就停下，让人自己处理（不写任何东西）
-  const designPlan = designMergePlan(target.path, source.path)
+  const layout = resolveLayout(repoRoot, config)
+  const designPlan = designMergePlan(target.path, source.path, layout)
   if (designPlan.conflict.length > 0) {
     const error = new Error(`design 有 ${designPlan.conflict.length} 个文件两边都改过，不能自动合并：${designPlan.conflict.slice(0, 6).join('、')}。先在其中一边解决，或把改动提交到设计库后再合`)
     error.conflicts = designPlan.conflict
     throw error
   }
 
-  const merge = await runGit(target.path, ['merge', '--no-ff', source.branch, '-m', `merge: ${source.branch} → ${target.branch}`])
+  // 能不能合：用与面板同一份判断（src/merge.js）—— 两边对不上是最难查的毛病
+  const ancestor = await runGit(repoRoot, ['merge-base', '--is-ancestor', target.branch, source.branch])
+  const srcStatus = await runGit(source.path, ['status', '--porcelain'])
+  const conflicts = mode === 'merge' ? await conflictFiles(repoRoot, target.branch, source.branch) : []
+  const plan = planStrategies({
+    contentSame: files.files === 0,
+    canFastForward: ancestor.ok,
+    canRebase: commits > 0 && srcStatus.out.trim() === '',
+    conflicts: conflicts.length,
+    designConflict: designPlan.conflict.length > 0,
+    designConflictFiles: designPlan.conflict,
+    targetBranch: target.branch,
+    sourceBranch: source.branch,
+  })
+  if (!plan[mode].available) {
+    const reason = plan[mode].reason ?? `${mode} 合并在这里做不了`
+    const error = new Error(
+      mode === 'merge' && conflicts.length > 0
+        ? `${reason}：${conflicts.slice(0, 6).join('、')}`
+        : reason,
+    )
+    if (mode === 'merge' && conflicts.length > 0) error.conflicts = conflicts
+    throw error
+  }
+
+  // 变基会改写源分支：先重放，失败就撤销，源分支回到原样
+  let rebased = false
+  if (mode === 'rebase') {
+    let reb = await runGit(source.path, ['rebase', '--no-update-refs', target.branch])
+    if (!reb.ok && /unknown option|usage:/iu.test(reb.err)) {
+      reb = await runGit(source.path, ['rebase', target.branch]) // 老版本 git 没有 --update-refs
+    }
+    if (!reb.ok) {
+      const raw = reb.err || reb.out
+      const conflicts = await conflictFiles(repoRoot, target.branch, source.branch)
+      await runGit(source.path, ['rebase', '--abort'])
+      const error = new Error(`变基失败，已撤销（源分支回到原样）：${raw}`)
+      error.conflicts = conflicts
+      throw error
+    }
+    rebased = true
+  }
+
+  const mergeArgs = mode === 'merge'
+    ? ['merge', '--no-ff', source.branch, '-m', `merge: ${source.branch} → ${target.branch}`]
+    : ['merge', '--ff-only', source.branch]
+  const merge = await runGit(target.path, mergeArgs)
   if (!merge.ok) {
     const raw = merge.err || merge.out
+    const rebasedNote = rebased ? '（源分支已经变基过了，它现在停在目标之上）' : ''
     // git 只在真要覆盖未跟踪文件/本地改动时才拒绝，把话说清楚，别让人以为合并本身坏了
     if (/would be overwritten by merge|untracked working tree files/iu.test(raw)) {
       throw new Error(`主检出的未跟踪文件会被这次合并覆盖，git 拒绝了。先挪走它们再合并：${raw}`)
@@ -1311,18 +676,19 @@ async function mergeCheckouts(ctx, sessionId, sourcePath, config) {
     if (/would be overwritten|local changes|Please commit your changes or stash them/iu.test(raw)) {
       throw new Error(`合并被 git 拒绝：主线的合并会覆盖主检出里 ${targetDirty} 个未提交改动（它们没被碰）。提交或还原后再试：${raw}`)
     }
-    throw new Error(`git merge 失败：${raw}`)
+    throw new Error(`git merge 失败${rebasedNote}：${raw}`)
   }
 
   // 代码合完再落 design：按三方计划把 theirs 的改动写进主检出，然后在设计库提交一次，
   // 这样设计库的这次提交就是下一次合并的 base（多个人先后改也不会互相踩）。
   let design = null
   try {
-    const applied = applyDesignPlan(target.path, source.path, designPlan)
+    const applied = applyDesignPlan(target.path, source.path, designPlan, layout)
     const commit = commitDesignToStore(
       target.path,
       target.path,
       `design: merge ${source.branch} → ${target.branch}（+${designPlan.update.length} ~${designPlan.remove.length} ⟳${designPlan.unchanged}）`,
+      layout,
     )
     design = {
       applied,
@@ -1337,11 +703,15 @@ async function mergeCheckouts(ctx, sessionId, sourcePath, config) {
   }
 
   return {
+    source: source.path,
     target: target.path,
     targetBranch: target.branch,
     branch: source.branch,
+    strategy: mode,
+    rebased,
     untrackedCount: untracked.length,
     commits,
+    files,
     design,
     conflicts: [],
     ignoredDrift: ignoredDrift(source.path, target.path, config?.syncIgnored),
@@ -1365,18 +735,20 @@ async function mergePreview(sourcePath, config) {
   const countRes = await runGit(repoRoot, ['rev-list', '--count', `${target.branch}..${source.branch}`])
   const commits = Number(countRes.out.trim() || 0)
   const diff = await runGit(repoRoot, ['diff', '--shortstat', `${target.branch}...${source.branch}`])
+  const files = parseShortstat(diff.out)
   const conflicts = commits > 0 ? await conflictFiles(repoRoot, target.branch, source.branch) : []
 
   // design 走真正的三方合并：base=设计库上次状态，ours=主检出，theirs=源检出。
   // 双方都改过同一文件就算冲突，先拦下来让人处理（和代码合并同一套规矩）。
-  const design = designMergePlan(target.path, source.path)
+  const layout = resolveLayout(repoRoot, config)
+  const design = designMergePlan(target.path, source.path, layout)
   const designConflict = design.conflict.length > 0
   // 不再因为主检出有未提交改动就直接判死：交给 git，撞了它会拒绝且不碰你的改动
-  const blocked = commits === 0
-    ? `分支 ${source.branch} 没有超出 ${target.branch} 的提交`
-    : (conflicts.length > 0
-      ? `预演发现 ${conflicts.length} 个代码冲突文件`
-      : (designConflict ? `预演发现 ${design.conflict.length} 个 design 冲突文件：${design.conflict.slice(0, 4).join('、')}` : null))
+  // 判「没什么可合」看内容，不看提交条数：内容一样就不该提示有东西要合。
+  const contentSame = files.files === 0
+  const blocked = contentSame
+    ? `分支 ${source.branch} 和 ${target.branch} 的内容已经一样，没有待合入的改动`
+    : null
   const dirtyNote = targetDirty > 0
     ? (() => {
       const staged = tracked.filter((line) => line.startsWith('A ')).length
@@ -1387,14 +759,31 @@ async function mergePreview(sourcePath, config) {
     })()
     : null
 
+  // 三种策略各自的前置条件：面板据此决定哪个可选、为什么不行
+  const ancestor = await runGit(repoRoot, ['merge-base', '--is-ancestor', target.branch, source.branch])
+  const srcStatus = await runGit(source.path, ['status', '--porcelain'])
+  const strategies = planStrategies({
+    contentSame,
+    canFastForward: ancestor.ok,
+    canRebase: commits > 0 && srcStatus.out.trim() === '',
+    conflicts: conflicts.length,
+    designConflict,
+    designConflictFiles: design.conflict,
+    targetBranch: target.branch,
+    sourceBranch: source.branch,
+  })
+
   return {
     source: source.path,
     target: target.path,
     sourceBranch: source.branch,
     targetBranch: target.branch,
     commits,
-    files: parseShortstat(diff.out),
+    files,
     conflicts,
+    canFastForward: strategies.ff.available,
+    canRebase: strategies.rebase.available,
+    strategies,
     design: {
       update: design.update.length,
       remove: design.remove.length,
@@ -1410,139 +799,8 @@ async function mergePreview(sourcePath, config) {
   }
 }
 
-/**
- * 启动客户端。
- *
- * 不用 MC 实例管理器那条 `gradlew --no-daemon`：`--no-daemon` 会让 Gradle 为这份 JVM 参数
- * 再 fork 一个「单次 daemon」，那个进程自己开控制台、把构建输出接走，结果外部日志里只剩头部，
- * 看起来就像启动即死。这里去掉 `--no-daemon`，让构建走常驻 daemon，输出由 gradlew 自己采、
- * 落到日志文件（stdio 直接接 fd，实测 cmd 子进程的输出能落盘）。
- */
-const launched = new Map()
-
-function processAlive(pid) {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
-}
-
-function readTextTail(file, bytes = 6000) {
-  try {
-    const stat = fs.statSync(file)
-    const start = Math.max(0, stat.size - bytes)
-    const fd = fs.openSync(file, 'r')
-    const buffer = Buffer.alloc(stat.size - start)
-    fs.readSync(fd, buffer, 0, buffer.length, start)
-    fs.closeSync(fd)
-    return buffer.toString('utf8')
-  } catch {
-    return ''
-  }
-}
-
-/** 启动到底怎么了：进程还在、构建完了没、失败原因是什么，外加控制台尾巴。 */
-function describeLaunch(entry) {
-  const alive = processAlive(entry.pid)
-  const outTail = readTextTail(entry.logFile)
-  const errTail = readTextTail(entry.errFile)
-  const combined = `${outTail}\n${errTail}`
-  let status = alive ? 'building' : 'exited'
-  let message = ''
-  if (alive && /Backend library: LWJGL|Setting user:|ModLauncher running|Loading \d+ mods/u.test(outTail)) {
-    status = 'game'
-  }
-  if (!alive) {
-    if (/BUILD FAILED|FAILURE:/u.test(combined)) {
-      status = 'failed'
-      const task = /Execution failed for task '([^']+)'/u.exec(errTail)
-      const what = /What went wrong:\s*\n\s*(.+)/u.exec(errTail)
-      message = [task ? `任务 ${task[1]}` : '', what ? what[1].trim().slice(0, 200) : '']
-        .filter(Boolean).join('：') || 'BUILD FAILED'
-    } else {
-      message = '进程已退出'
-    }
-  }
-  const lines = (text, count) => text.split('\n').filter((line) => line.trim() !== '').slice(-count)
-  return {
-    status,
-    pid: entry.pid,
-    startedAt: entry.startedAt ?? null,
-    elapsedMs: entry.startedAt ? Date.now() - entry.startedAt : null,
-    logFile: entry.logFile,
-    errorLog: entry.errFile,
-    message,
-    tail: lines(outTail, 40),
-    gameTail: status === 'game'
-      ? lines(readTextTail(path.join(entry.checkoutPath, 'run', 'logs', 'latest.log')), 25)
-      : [],
-  }
-}
-
-/** 当前跟踪的启动：检出路径（小写）→ 状态。 */
-function describeLaunches() {
-  const result = {}
-  for (const [key, entry] of launched) result[key] = describeLaunch(entry)
-  return result
-}
-
-async function launchClient(checkoutPath, side) {
-  if (side !== 'client') throw new Error('目前只做了客户端启动')
-  const previous = launched.get(checkoutPath.toLowerCase())
-  if (previous && processAlive(previous.pid)) {
-    throw new Error(`这个检出的客户端还在跑（pid ${previous.pid}，日志 ${previous.logFile}）`)
-  }
-  const gradlew = path.join(checkoutPath, 'gradlew.bat')
-  if (!fs.existsSync(gradlew)) throw new Error(`找不到 gradlew.bat：${gradlew}`)
-
-  const logDir = path.join(checkoutPath, 'logs')
-  fs.mkdirSync(logDir, { recursive: true })
-  const stamp = new Date().toISOString().replace(/[:.]/gu, '-').slice(0, 19)
-  const logFile = path.join(logDir, `launch-client-${stamp}.log`)
-  fs.writeFileSync(logFile,
-    `# ${new Date().toISOString()}  启动 ${path.basename(checkoutPath)} 客户端\n`
-    + `# cwd=${checkoutPath}\n# cmd=gradlew --console=plain runClient\n`)
-
-  const fd = fs.openSync(logFile, 'a')
-  fs.closeSync(fd)
-  const errFile = logFile.replace(/\.log$/u, '.err.log')
-  const pidFile = `${logFile}.pid`
-  const quote = (value) => `'${String(value).replace(/'/gu, "''")}'`
-  // 走 Start-Process -RedirectStandardOutput：把子进程 stdout 接到管道再写文件，
-  // 比直接把裸文件句柄继承给 java 靠谱（后者一行都不落）。
-  // pid 用文件回传：execFileSync 的管道会被长命的 gradle 子进程holding住 → ETIMEDOUT。
-  const script = [
-    `$p = Start-Process -WindowStyle Hidden -PassThru -WorkingDirectory ${quote(checkoutPath)}`,
-    `-FilePath ${quote(gradlew)} -ArgumentList '--console=plain','runClient'`,
-    `-RedirectStandardOutput ${quote(logFile)} -RedirectStandardError ${quote(errFile)};`,
-    `$p.Id | Set-Content -LiteralPath ${quote(pidFile)} -Encoding ASCII`,
-  ].join(' ')
-  try {
-    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      stdio: 'ignore', windowsHide: true, timeout: 25000,
-    })
-  } catch (error) {
-    throw new Error(`启动失败：${error?.message ?? error}`)
-  }
-  let pid = 0
-  try { pid = Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0 } catch { pid = 0 }
-  launched.set(checkoutPath.toLowerCase(), {
-    pid, logFile, errFile, checkoutPath, startedAt: Date.now(),
-  })
-  const gameDir = path.join(checkoutPath, 'run')
-  const title = displayForPath(checkoutPath)
-  renameClientWindow(title, gameDir)
-  return {
-    runConfigName: title,
-    side: 'client',
-    pid,
-    logFile,
-    errorLog: errFile,
-    gameDir,
-  }
-}
+// 客户端启动整套搬到 src/adapter-mc.js 了：起进程、认「构建完了没」、改窗口标题
+// 都是 Minecraft 特有的，通用形态的仓库不该背着这份代码。
 
 // ─────────────────────────────────────────────────────────────── HTTP
 
@@ -1623,6 +881,22 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * 模型工具：让 AI 走一条受约束的路去动 git，而不是自己敲命令。
+   *
+   * 工具能做的事是面板能力的子集 —— 面板上有的（建检出、丢检出、删分支）都不给 AI，
+   * AI 只有「看」和「合」。合并策略必须显式选（ff / merge / rebase），
+   * 不替 AI 做主；插件自己所在的仓库则完全不许合并。
+   */
+  const host = {
+    selfRepoRoot: () => selfRepoRoot(),
+    dirtyPaths: (dir) => dirtyPaths(dir),
+    listRefs: (repoRoot) => listRefs(repoRoot),
+    previewMerge: (sourcePath) => mergePreview(sourcePath, config),
+    mergeCheckouts: (sourcePath, strategy) => mergeCheckouts(ctx, null, sourcePath, config, strategy),
+  }
+  registerWorktreeTools(ctx, config, host)
+
   ctx.inject(['webServer'], (scope) => {
     const server = scope.webServer
     let expectedPort = ''
@@ -1690,7 +964,7 @@ export function apply(ctx, config = {}) {
             if (op === 'merge') {
               const source = String(payload.path ?? '')
               if (source === '') throw new Error('缺少 path')
-              const merged = await mergeCheckouts(ctx, sessionId, source, config)
+              const merged = await mergeCheckouts(ctx, sessionId, source, config, mergeStrategyOf(payload))
               invalidateState(cache)
               return ok(res, merged)
             }
@@ -1717,7 +991,7 @@ export function apply(ctx, config = {}) {
               const entry = pending.get(id)
               if (!entry) throw new Error('这条合并请求已经不存在（可能已确认、取消或过期）')
               pending.delete(id)
-              const merged = await mergeCheckouts(ctx, sessionId, entry.preview.source, config)
+              const merged = await mergeCheckouts(ctx, sessionId, entry.preview.source, config, mergeStrategyOf(payload))
               invalidateState(cache)
               return ok(res, merged)
             }
@@ -1732,16 +1006,21 @@ export function apply(ctx, config = {}) {
               const target = String(payload.path ?? '')
               if (target === '') throw new Error('缺少 path')
               const side = payload.side === 'server' ? 'server' : 'client'
-              return ok(res, await launchClient(target, side))
+              const root = await findRepo(target)
+              if (root === null) throw new Error(`不是 git 检出：${target}`)
+              const layout = resolveLayout(root, config)
+              if (!layout.profile.launch) {
+                throw new Error(`这个仓库是「${layout.profile.label}」形态，没有可启动的客户端`)
+              }
+              return ok(res, await layout.profile.launch(target, side, displayForPath))
             }
 
             if (op === 'stop') {
               const target = String(payload.path ?? '')
-              const entry = launched.get(target.toLowerCase())
-              if (!entry) throw new Error('这个检出没有由面板启动的客户端')
-              try { execFileSync('taskkill', ['/PID', String(entry.pid), '/T', '/F'], { windowsHide: true }) } catch { /* 已经退了 */ }
-              launched.delete(target.toLowerCase())
-              return ok(res, { stopped: entry.pid })
+              if (target === '') throw new Error('缺少 path')
+              const pid = stopLaunch(target)
+              if (!pid) throw new Error('这个检出没有由面板启动的客户端')
+              return ok(res, { stopped: pid })
             }
 
             if (op === 'discard-preview') {
@@ -1753,7 +1032,7 @@ export function apply(ctx, config = {}) {
             if (op === 'discard') {
               const source = String(payload.path ?? '')
               if (source === '') throw new Error('缺少 path')
-              const discarded = await discardCheckout(ctx, sessionId, source)
+              const discarded = await discardCheckout(ctx, sessionId, source, config)
               invalidateState(cache)
               return ok(res, discarded)
             }
@@ -1777,8 +1056,11 @@ export function apply(ctx, config = {}) {
               const status = await runGit(entry.path, ['status', '--porcelain'])
               const { tracked } = splitStatus(status.out)
               const dirty = tracked.length
-              const behind = Number((await runGit(root, ['rev-list', '--count', `${entry.branch}..${upstream}`])).out.trim() || 0)
-              if (behind === 0) throw new Error(`分支已经跟 ${upstream} 一致，没有要合的提交`)
+              const behindCommits = Number((await runGit(root, ['rev-list', '--count', `${entry.branch}..${upstream}`])).out.trim() || 0)
+              // 落后多少按真实内容算：主线多出来的那部分内容，而不是提交条数
+              const behind = await contentDiff(root, entry.branch, upstream)
+              if (behindCommits === 0) throw new Error(`分支已经跟 ${upstream} 一致，没有要合的提交`)
+              if (behind && behind.files === 0) throw new Error(`分支内容已经跟 ${upstream} 一样，没有要合的改动`)
 
               const conflicts = await conflictFiles(root, entry.branch, upstream)
               if (conflicts.length > 0) {
@@ -1803,17 +1085,18 @@ export function apply(ctx, config = {}) {
               // design 也顺带跟上主检出（三方合并：base=设计库、ours=这个检出、theirs=主检出）
               let design = null
               try {
-                const plan = designMergePlan(entry.path, primary.path)
+                const layout = resolveLayout(root, config)
+                const plan = designMergePlan(entry.path, primary.path, layout)
                 if (plan.conflict.length > 0) {
                   design = { conflict: plan.conflict, applied: 0 }
                 } else {
-                  design = { applied: applyDesignPlan(entry.path, primary.path, plan), conflict: [] }
+                  design = { applied: applyDesignPlan(entry.path, primary.path, plan, layout), conflict: [] }
                 }
               } catch (error) {
                 design = { error: String(error?.message ?? error) }
               }
               invalidateState(cache)
-              return ok(res, { behind, branch: entry.branch, upstream, design })
+              return ok(res, { behind, behindCommits, branch: entry.branch, upstream, design })
             }
 
             if (op === 'seed-checkout') {
@@ -1826,9 +1109,10 @@ export function apply(ctx, config = {}) {
               const primary = entries[0]
               const entry = entries.find((item) => samePath(item.path, target))
               if (!primary || !entry) throw new Error('不在本仓库的检出列表里')
-              const design = copyDesignFromPrimary(primary.path, entry.path)
+              const layout = resolveLayout(root, config)
+              const design = copyDesignFromPrimary(primary.path, entry.path, layout.privateDocs)
               let linked = 0
-              for (const name of SHARED_LINKS) {
+              for (const name of layout.profile.sharedDirs) {
                 if (linkSharedDir(primary.path, entry.path, name)) linked += 1
               }
               invalidateState(cache)
@@ -1846,7 +1130,7 @@ export function apply(ctx, config = {}) {
               const entry = entries.find((item) => samePath(item.path, target))
               if (!primary || !entry) throw new Error('不在本仓库的检出列表里')
               const message = `design: ${displayForPath(entry.path)}（${entry.branch ?? 'detached'}）`
-              const result = commitDesignToStore(primary.path, entry.path, message)
+              const result = commitDesignToStore(primary.path, entry.path, message, resolveLayout(root, config))
               invalidateState(cache)
               return ok(res, result)
             }
@@ -1862,7 +1146,8 @@ export function apply(ctx, config = {}) {
               const entries = await listWorktrees(root)
               const primary = entries[0]
               if (!primary) throw new Error('找不到主检出')
-              const store = designStoreDir(primary.path)
+              const layout = resolveLayout(root, config)
+              const store = designStoreDir(primary.path, layout.storeDir)
               if (!fs.existsSync(path.join(store, '.git'))) throw new Error('设计库还没建')
               const head = storeGit(store, ['rev-parse', '--short', 'HEAD']).trim()
               if (head === '') throw new Error('设计库还没有提交')
@@ -1873,7 +1158,7 @@ export function apply(ctx, config = {}) {
               return ok(res, {
                 undone: head,
                 head: storeGit(store, ['rev-parse', '--short', 'HEAD']).trim(),
-                files: listFilesDeep(path.join(store, 'design')).length,
+                files: listFilesDeep(path.join(store, layout.privateDocs)).length,
               })
             }
 
