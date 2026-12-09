@@ -124,6 +124,8 @@ window.__ModuleLoader__.load({
       refs: '分支',
       checkout: '检出',
       noRefs: '没有分支标签',
+      sameContent: '内容相同（同一份内容的多次提交）',
+      converge: '几条泳道在这里汇合',
       runsTitle: '运行',
       noOutput: '（还没有输出）',
       alreadyHere: '已经在这个检出里了 —— 切到同一目录不会产生会话事件，也不会有提示词',
@@ -228,6 +230,8 @@ window.__ModuleLoader__.load({
       refs: 'branches',
       checkout: 'checkout',
       noRefs: 'no branch labels',
+      sameContent: 'same content (several commits, one result)',
+      converge: 'lanes converge here',
       runsTitle: 'Runs',
       noOutput: '(no output yet)',
       alreadyHere: 'Already in this checkout — switching to the same directory writes no session event and sends no notice.',
@@ -311,6 +315,7 @@ window.__ModuleLoader__.load({
 .wtb-line:hover { background:var(--dsw-alias-bg-layer-2); border-radius:6px; }
 .wtb-svg { flex:none; overflow:visible; }
 .wtb-sha { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:11px; font-weight:600; flex:none; }
+.wtb-fold { font-size:10px; font-weight:600; padding:0 4px; border-radius:4px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); flex:none; cursor:default; }
 .wtb-subj { font-size:11.5px; color:var(--dsw-alias-label-primary); white-space:nowrap; flex:none; }
 .wtb-ref { font-size:10.5px; padding:0 5px; border-radius:4px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); border:1px solid transparent; flex:none; font:inherit; }
 .wtb-ref-btn { cursor:pointer; color:var(--dsw-alias-label-primary); border-color:var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-base); font-size:10.5px; }
@@ -387,6 +392,12 @@ window.__ModuleLoader__.load({
       const lines = [`${node.sha}  ${node.subject}`]
       if (node.refs.length > 0) lines.push(`${t('refs')}: ${node.refs.join(', ')}`)
       else lines.push(t('noRefs'))
+      const members = node.members ?? []
+      if (members.length > 1) {
+        lines.push(`${t('sameContent')} ×${members.length}:`)
+        for (const member of members) lines.push(`  ${member.sha}  ${member.subject}`)
+      }
+      if (node.merge) lines.push(t('converge'))
       if (checkout) {
         const dirty = checkout.dirty.files > 0 || checkout.dirty.untracked > 0
         lines.push(`${t('checkout')}: ${checkout.name} (${checkout.branch})`)
@@ -441,7 +452,7 @@ window.__ModuleLoader__.load({
           fill: 'none', stroke: laneColor(edge.lane), strokeWidth: 1.5, opacity: 0.8,
         }))
       }
-      // 提交点：合并点画成空心圈，普通提交实心
+      // 内容点：几条泳道在这里汇合画成空心圈，普通行实心
       shapes.push(h('circle', {
         key: 'node',
         cx: laneX(node.lane), cy, r: R,
@@ -458,6 +469,12 @@ window.__ModuleLoader__.load({
       },
         h('svg', { className: 'wtb-svg', width, height: ROW_H, viewBox: `0 0 ${width} ${ROW_H}` }, shapes),
         h('span', { className: 'wtb-sha', style: { color } }, node.sha),
+        (node.members ?? []).length > 1
+          ? h('span', {
+            className: 'wtb-fold',
+            title: tooltipFor(node, checkout, t),
+          }, `×${node.members.length}`)
+          : null,
         h('span', { className: 'wtb-subj', title: node.subject }, node.subject),
         (node.refs ?? []).map((ref) => {
           const owner = byBranch.get(ref)
@@ -1066,8 +1083,18 @@ window.__ModuleLoader__.load({
       const bySha = useMemo(() => {
         const map = new Map()
         for (const item of checkouts) if (item.head) map.set(item.head, item)
+        // 一行可能折了好几个提交；检出落在其中任意一个上都算数，
+        // 所以这一行代表的 sha（最老那个）也要指向同一个检出。
+        for (const node of nodes) {
+          const owner = (node.members ?? []).map((member) => map.get(member.sha)).find(Boolean)
+          if (!owner) continue
+          for (const member of node.members ?? []) {
+            if (member.sha && !map.has(member.sha)) map.set(member.sha, owner)
+          }
+          if (node.sha && !map.has(node.sha)) map.set(node.sha, owner)
+        }
         return map
-      }, [checkouts])
+      }, [checkouts, nodes])
       const byBranch = useMemo(() => {
         const map = new Map()
         for (const item of checkouts) if (item.branch) map.set(item.branch, item)

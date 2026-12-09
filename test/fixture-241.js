@@ -1,0 +1,102 @@
+/**
+ * catoxides-battle-rebuild-241 的真实提交窗口（2026-12-09 实测）。
+ *
+ * 只存 sha / tree / parents 三样：断言全靠它们，标题不进断言，
+ * 免得抄录标题时掺进错字。顺序 = git log --date-order（新→旧），深度 30。
+ *
+ * 复现命令：
+ *   git log --date-order -n30 --format="%h %T %P" \
+ *     main agent/wt-3e460e agent/wt-7be24d agent/wt-7cdb45 agent/wt-ee0117
+ */
+
+export const FIXTURE = [
+  ['04314ec', 'da6d8a2e46ee8ecd7d355b50ddb1ec112e834668', ['1862e5418675936b9128f106a1a21c6070e208a7', '64ae790e16602f7299ae38c4af97403d08b8bacc']],
+  ['1862e54', '1b995756a41aefb9f1cf443b60747a5c1d54d52d', ['671af7fced411b48c75b2f3ffb7d77bac9cefbec']],
+  ['671af7f', '50f22b9350cbac6bc2a8325ee96e966a5a3bc3c9', ['b85ad1a06b4817d063c0ff5beffc47707f7904c3']],
+  ['64ae790', 'c88176ad85e28fe075b4099d73018063876f702d', ['02987195b686abfbe64a57f5b6cdc53a4962c899']],
+  ['0298719', '8eded209d14bd34d57d8c1776b09db8530a86027', ['e2a6ee512b0ea48f3569fe75e3e9250eb4c9ed06']],
+  ['e2a6ee5', 'c88176ad85e28fe075b4099d73018063876f702d', ['d70dc49c82ae266b33ffa26d60fc8147d032c3b6']],
+  ['b85ad1a', '9cc3f089208a250d258c4bf88207ca797343c0d4', ['5be65991249bbd08c9ad6c077583c7233e346969', 'eb1734f8b5da41d7d49966b00c9d1f1aae22f1fd']],
+  ['25363eb', '9cc3f089208a250d258c4bf88207ca797343c0d4', ['b942a8e939167334af2b0c2f6245c8e1f6fe317e', 'eb1734f8b5da41d7d49966b00c9d1f1aae22f1fd']],
+  ['f914d96', '9cc3f089208a250d258c4bf88207ca797343c0d4', ['a20852dc5fb38cbb8a78ea64641a8cbceaee103b', 'eb1734f8b5da41d7d49966b00c9d1f1aae22f1fd']],
+  ['d70dc49', '9cc3f089208a250d258c4bf88207ca797343c0d4', ['fb482fa106ff5e1fad44631f80a5c6df4eff83a0', 'eb1734f8b5da41d7d49966b00c9d1f1aae22f1fd']],
+  ['eb1734f', '9cc3f089208a250d258c4bf88207ca797343c0d4', ['1750fe4abe16cc185b1449c3e1e90cf237acad61', 'fb482fa106ff5e1fad44631f80a5c6df4eff83a0']],
+  ['fb482fa', '6e891a12c85dffaed9f0333106a2926bbbe1d339', ['c2e924b0c20bec56f0169985cfb79f6ccd2df9f8']],
+  ['c2e924b', 'c5c2b2f47693457740e261e0f17f94c4097321e7', ['bd742c427c722ebfb503aa92aa53ad5ca34e66c1']],
+  ['bd742c4', '1bfa0945941494ade0e9e2da9c66f4c77bd59ef3', ['7cb3e3e9e3a7d9f8afa58539450ddd94bebe051c']],
+  ['1750fe4', '2ff4f09d9d6b214d480198a9e8dd29730738753e', ['b942a8e939167334af2b0c2f6245c8e1f6fe317e', 'a20852dc5fb38cbb8a78ea64641a8cbceaee103b']],
+  ['a20852d', 'c962ebf7afd7dd94a162809d7bd69cf9fb9b0291', ['d6a55622fd5469fa383059e52f0faec4215ef0d7']],
+  ['d6a5562', '26400b5487eaab7adb508bc8b374db137e27c455', ['6cbc4d07fa9f5e02ba403cb449b093eaffe2e14f']],
+  ['6cbc4d0', '35db1284402fd768c9d6835d1551f09900a83ca8', ['07b7fdd5aaa9f3b491b4a5cf3b6a77bb2947b495']],
+  ['07b7fdd', '614d3c139b3ff5c33c381b609c73d71c6ac4349a', ['1bc10e4cbee9a468b28e526579be5b5d3b77ae53']],
+  ['1bc10e4', 'caeea5fc705bcd89d6233277bce2d7189d4ac00c', ['f3758f4c8f35b39707c8e4609e9db96c7f996773']],
+  ['f3758f4', '6e57b9e32e7b99b97a95858c4e59fa25f2b6536e', ['be9c77bd6d6f6685c21313477c26ba0a741c110d']],
+  ['be9c77b', 'f8302af82d1bf0e831569f491a2c14eefb09721a', ['97c55e3446744e74252369955e651a43a99186e6']],
+  ['97c55e3', 'be663824dc8f84d0848875c2e8139999f5c8deb0', ['a7bdd3b2517159cc3ba662e320f6ce64cd25dfd14']],
+  ['a7bdd3b', '5d136eef543ecf5ffd752eefb2c4eed51ee1b0e5', ['d54e025251f5bed335d3045ac02f3ae0b1a7828e']],
+  ['d54e025', 'b9923a889b3572043c975be4e1a78291503003ec', ['be59e0e90ffc424ef98c6360a18cb0396330c90b']],
+  ['be59e0e', '0d86bad7782fd4a7e8c901f610d68317282395e3', ['cf54d1fc8ff4d6f1464bf658c133050d5df67a24']],
+  ['cf54d1f', 'c8f14eecf2dc921f8ba95a47e3c67f3f55b6f4d9', ['8976e3c20540f1475a8271cd7b07d314127de436']],
+  ['8976e3c', 'b52416b0afb4079b830a552c216f53d7814d7e7f', ['d772324bbb5187d55159a2e92ad8408a155d0125']],
+  ['d772324', '1d0af9adbdb3051092ea07cc3ea66addda804330', ['33ab1045c4b62d671c9a84166d311f643f02edc6']],
+  ['b942a8e', '6b5f77ef13dbbc05facda31b0d53432af5a57c7d', ['fe88de784b064b9f046ea16842a7978bd7342e96']],
+]
+
+const FULL = {
+  '04314ec': '04314ecb31541060c145de39a62f629c4f496ca0',
+  '1862e54': '1862e5418675936b9128f106a1a21c6070e208a7',
+  '671af7f': '671af7fced411b48c75b2f3ffb7d77bac9cefbec',
+  '64ae790': '64ae790e16602f7299ae38c4af97403d08b8bacc',
+  '0298719': '02987195b686abfbe64a57f5b6cdc53a4962c899',
+  'e2a6ee5': 'e2a6ee512b0ea48f3569fe75e3e9250eb4c9ed06',
+  'b85ad1a': 'b85ad1a06b4817d063c0ff5beffc47707f7904c3',
+  '25363eb': '25363eba99faa4b7e63ea5ae29e1ffce6baaf039',
+  'f914d96': 'f914d96f6713a5394655aa13546092c514fed3c1',
+  'd70dc49': 'd70dc49c82ae266b33ffa26d60fc8147d032c3b6',
+  'eb1734f': 'eb1734f8b5da41d7d49966b00c9d1f1aae22f1fd',
+  'fb482fa': 'fb482fa106ff5e1fad44631f80a5c6df4eff83a0',
+  'c2e924b': 'c2e924b0c20bec56f0169985cfb79f6ccd2df9f8',
+  'bd742c4': 'bd742c427c722ebfb503aa92aa53ad5ca34e66c1',
+  '1750fe4': '1750fe4abe16cc185b1449c3e1e90cf237acad61',
+  'a20852d': 'a20852dc5fb38cbb8a78ea64641a8cbceaee103b',
+  'd6a5562': 'd6a55622fd5469fa383059e52f0faec4215ef0d7',
+  '6cbc4d0': '6cbc4d07fa9f5e02ba403cb449b093eaffe2e14f',
+  '07b7fdd': '07b7fdd5aaa9f3b491b4a5cf3b6a77bb2947b495',
+  '1bc10e4': '1bc10e4cbee9a468b28e526579be5b5d3b77ae53',
+  'f3758f4': 'f3758f4c8f35b39707c8e4609e9db96c7f996773',
+  'be9c77b': 'be9c77bd6d6f6685c21313477c26ba0a741c110d',
+  '97c55e3': '97c55e3446744e74252369955e651a43a99186e6',
+  'a7bdd3b': 'a7bdd3b2517159cc3ba662e320f6ce64cd25dfd14',
+  'd54e025': 'd54e025251f5bed335d3045ac02f3ae0b1a7828e',
+  'be59e0e': 'be59e0e90ffc424ef98c6360a18cb0396330c90b',
+  'cf54d1f': 'cf54d1fc8ff4d6f1464bf658c133050d5df67a24',
+  '8976e3c': '8976e3c20540f1475a8271cd7b07d314127de436',
+  'd772324': 'd772324bbb5187d55159a2e92ad8408a155d0125',
+  'b942a8e': 'b942a8e939167334af2b0c2f6245c8e1f6fe317e',
+}
+
+/** 窗口外的父提交：只被引用，不在窗口里。 */
+export const OUTSIDE = {
+  '5be6599': '5be65991249bbd08c9ad6c077583c7233e346969',
+  'fe88de7': 'fe88de784b064b9f046ea16842a7978bd7342e96',
+  '7cb3e3e': '7cb3e3e9e3a7d9f8afa58539450ddd94bebe051c',
+  '33ab104': '33ab1045c4b62d671c9a84166d311f643f02edc6',
+}
+
+/** 装成 buildRows 认的提交对象。 */
+export function fixtureCommits() {
+  return FIXTURE.map(([short, tree, parents]) => ({
+    full: FULL[short],
+    short,
+    tree,
+    subject: `commit ${short}`,
+    parents,
+    refs: [],
+  }))
+}
+
+/** base=main 的第一父链（窗口内的部分），供泳道分配当作主干。 */
+export function fixtureTrunk() {
+  // main = eb1734f → 1750fe4 → b942a8e → fe88de7（窗口外）
+  return new Set([FULL.eb1734f, FULL['1750fe4'], FULL.b942a8e])
+}

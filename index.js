@@ -18,6 +18,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { buildRows, parseCommits } from './src/graph.js'
 
 export const name = 'worktree-board'
 export const inject = ['webServer', 'workingDirectory', 'agents']
@@ -128,141 +129,39 @@ async function listWorktrees(repoRoot) {
   })
 }
 
-function parseRefs(text) {
-  if (typeof text !== 'string' || text.trim() === '') return []
-  return text
-    .replace(/^[\s(]+/u, '')
-    .replace(/[\s)]+$/u, '')
-    .split(',')
-    .map((part) => part.trim())
-    .filter((part) => part !== '')
-    .map((part) => (part.startsWith('HEAD -> ') ? part.slice(8).trim() : part))
-}
-
-/** 提交图：按 git 的 date-order 顺序自己分泳道，产出「圆点 + 连线」需要的几何数据。 */
+/**
+ * 提交图：产出「圆点 + 连线」需要的几何数据。
+ *
+ * 一行 = 一份内容，不是一个提交：合并提交不占行，同内容的历史提交折成一行。
+ * 真正的行划分与泳道分配在 src/graph.js 里（纯函数，可单测）。
+ */
 async function buildGraph(repoRoot, refs, depth, trunkChain) {
-  const format = '%H%x1f%P%x1f%h%x1f%s%x1f%d'
+  const format = '%H%x1f%P%x1f%h%x1f%T%x1f%s%x1f%d'
   const res = await runGit(repoRoot, ['log', '--date-order', `-n${depth}`, `--format=${format}`, ...refs])
   if (!res.ok) return { nodes: [], laneCount: 0, error: res.err || 'git log 失败' }
 
-  const commits = []
-  for (const raw of res.out.split('\n')) {
-    if (raw.trim() === '') continue
-    const [full, parentText, short, subject, decoration] = raw.split('\u001f')
-    commits.push({
-      full,
-      short,
-      parents: String(parentText ?? '').split(' ').filter(Boolean),
-      subject: subject ?? '',
-      refs: parseRefs(decoration ?? ''),
-    })
-  }
-
-  // 主干 = base 的第一父链，永远占 0 号泳道；分支只允许用 ≥1 的泳道。
-  // 分支遇到主干上的提交时并进去（画一条并入线），而不是把主干挤到右边——
-  // 泳道序号决定颜色（client.js 的 LANE_COLORS），主干一跳道就会换色。
-  const trunk = trunkChain instanceof Set ? trunkChain : new Set()
-  const lanes = []
-  const nodes = []
-  const joins = new Map() // sha → 需要在这一行并入的泳道（在父提交那行画收线）
-  let laneCount = 0
-
-  /** 给非主干提交找泳道：0 号留给主干，从 1 号开始找空位。 */
-  const allocateBranchLane = (sha) => {
-    for (let index = 1; index < lanes.length; index += 1) {
-      if (lanes[index] === null) { lanes[index] = sha; return index }
+  const { rows, laneCount } = buildRows(parseCommits(res.out), trunkChain)
+  const nodes = rows.map((row) => {
+    // 行按最老的同内容提交定位（anchor），但对外展示与「从这里开新检出」
+    // 都用这一行里最新的那个提交（tip）—— 那才是这条线的尖端。
+    const tip = row.members[0]
+    return {
+      sha: tip?.sha ?? row.sha,
+      full: tip?.full ?? row.full,
+      anchor: row.full,
+      subject: tip?.subject ?? row.subject,
+      refs: row.refs,
+      parents: row.parents.map((parent) => parent.slice(0, 7)),
+      lane: row.lane,
+      above: row.above,
+      below: row.below,
+      used: row.used,
+      edges: row.edges,
+      incoming: row.incoming,
+      merge: row.join,
+      members: row.members,
     }
-    lanes.push(sha)
-    return lanes.length - 1
-  }
-
-  for (const commit of commits) {
-    // 这个提交的落点：已经有泳道在等它就复用，否则开一条（主干固定 0）
-    let lane = lanes.indexOf(commit.full)
-    if (lane === -1) {
-      if (trunk.has(commit.full) && lanes[0] == null) {
-        lane = 0
-        lanes[0] = commit.full
-      } else {
-        lane = allocateBranchLane(commit.full)
-      }
-    }
-    // 同一提交被多条泳道盯着：左边那条继续，其余在本行并入（画成 |/ 的收线）
-    const incoming = []
-    for (let index = lane + 1; index < lanes.length; index += 1) {
-      if (lanes[index] === commit.full) incoming.push(index)
-    }
-    const before = lanes.slice()
-    for (const index of incoming) lanes[index] = null
-
-    const edges = []
-    if (commit.parents.length === 0) {
-      lanes[lane] = null
-    } else {
-      const first = commit.parents[0]
-      const existing = lanes.indexOf(first)
-      if (existing !== -1 && existing !== lane) {
-        if (existing > lane) {
-          // 父提交在右边：本泳道接管它（主干不跳道），右边那条稍后在父提交那行并入
-          lanes[lane] = first
-          edges.push({ lane })
-          const set = joins.get(first) ?? new Set()
-          set.add(existing)
-          joins.set(first, set)
-        } else {
-          // 父提交在左边（多是主干）：本泳道到此为止，画一条斜线过去
-          lanes[lane] = null
-          edges.push({ lane: existing })
-        }
-      } else {
-        lanes[lane] = first
-        edges.push({ lane })
-      }
-      for (let index = 1; index < commit.parents.length; index++) {
-        const parent = commit.parents[index]
-        let target = lanes.indexOf(parent)
-        if (target === -1) {
-          if (trunk.has(parent) && lanes[0] == null) {
-            target = 0
-            lanes[0] = parent
-          } else {
-            target = allocateBranchLane(parent)
-          }
-        }
-        edges.push({ lane: target })
-      }
-    }
-    while (lanes.length > 0 && lanes[lanes.length - 1] === null) lanes.pop()
-    const after = lanes.slice()
-
-    const used = new Set([lane])
-    const width = Math.max(before.length, after.length)
-    for (let index = 0; index < width; index++) {
-      if (before[index] != null) used.add(index)
-      if (after[index] != null) used.add(index)
-    }
-    for (const edge of edges) used.add(edge.lane)
-    const usedList = [...used].sort((a, b) => a - b)
-    laneCount = Math.max(laneCount, usedList[usedList.length - 1] + 1)
-
-    const extraIncoming = [...(joins.get(commit.full) ?? [])].filter((item) => item !== lane)
-    joins.delete(commit.full)
-
-    nodes.push({
-      sha: commit.short,
-      full: commit.full,
-      subject: commit.subject,
-      refs: commit.refs,
-      parents: commit.parents.map((parent) => parent.slice(0, 7)),
-      lane,
-      above: before[lane] != null,
-      below: after[lane] != null,
-      used: usedList,
-      edges,
-      incoming: extraIncoming,
-      merge: commit.parents.length > 1,
-    })
-  }
+  })
   return { nodes, laneCount }
 }
 
