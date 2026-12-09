@@ -1,0 +1,5 @@
+* text=auto
+*.png binary
+*.jar binary
+*.zst binary
+*.tgz binary

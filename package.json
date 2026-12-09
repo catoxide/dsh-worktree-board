@@ -1,14 +1,33 @@
 {
   "name": "dsh-worktree-board",
-  "version": "0.1.0",
-  "private": true,
-  "description": "Worktree board: see every checkout of a repository in the right sidebar and move the session into one.",
+  "version": "1.0.0",
+  "description": "Worktree board for DeepSeek Harness: see every checkout of a repository in the right sidebar, judge ahead/behind by real content instead of commit count, and merge a checkout back with an explicit strategy.",
   "icon": "icon.svg",
   "type": "module",
-  "main": "index.js",
-  "scripts": {
-    "test": "node --test"
+  "license": "MIT",
+  "author": "catoxide (https://github.com/catoxide)",
+  "homepage": "https://github.com/catoxide/dsh-worktree-board#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/catoxide/dsh-worktree-board.git"
   },
+  "bugs": {
+    "url": "https://github.com/catoxide/dsh-worktree-board/issues"
+  },
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "git",
+    "worktree",
+    "branch",
+    "merge",
+    "rebase",
+    "code-review",
+    "lane-graph"
+  ],
+  "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -24,8 +43,29 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "README.zh.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "NOTICE",
+    "LICENSE"
   ],
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.1-0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "pack:dry": "npm pack --dry-run"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-tools": "*"
+  },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

@@ -1,5 +1,9 @@
 node_modules/
-*.tgz
 *.log
+*.tgz
 .scratch/
+coverage/
 .DS_Store
+Thumbs.db
+.idea/
+.plugin-market/
