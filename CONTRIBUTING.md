@@ -37,6 +37,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-worktree-board
 | `src/adapter-mc.js` | Everything Minecraft-specific (instances, artifacts, launching) |
 | `src/win-disk.js` | Windows: release file locks, remove directories |
 | `client.js` | Browser module: the right-sidebar tab |
+| `scripts/make-icon.py` | Regenerates `assets/icon-180.png` / `icon-512.png` from the icon geometry (PIL) |
 | `test/` | Node test suite (`node --test`) |
 
 ## Pull requests / 提交 PR
