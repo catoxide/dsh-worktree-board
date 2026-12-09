@@ -228,14 +228,18 @@ function newestJar(checkoutPath) {
 // ─────────────────────────────────────────────────────────────── 状态扫描
 
 /**
- * 真正待合入的提交数：`git cherry` 按 patch-id 判等价 —— 已经在 base 里有等价补丁的
- * 提交不算，`--no-ff` 同步产生的合并提交也不计（git cherry 本身跳过 merge）。
- * 返回 null 表示判定失败，调用方退回用提交条数。
+ * 领先 / 落后按「真实内容」算，不按提交条数。
+ *
+ * 提交条数在这个项目里已经没有意义了 —— 提交图的一行是一份内容，
+ * 六个内容相同的合并提交也只是一份内容。这里用双向的 tree 差：
+ *   ahead  = merge-base → head  的内容差（这个检出比基线多了什么）
+ *   behind = merge-base → base  的内容差（这个检出比基线少了什么）
+ * 内容一样就显示 0，和图里那一行显示成一份内容是一致的。
  */
-async function pendingCommitCount(dir, base, head) {
-  const res = await runGit(dir, ['cherry', base, head])
+async function contentDiff(dir, from, to) {
+  const res = await runGit(dir, ['diff', '--shortstat', `${from}...${to}`])
   if (!res.ok) return null
-  return res.out.split('\n').filter((line) => line.startsWith('+')).length
+  return parseShortstat(res.out)
 }
 
 async function checkoutState(entry, base, sessionCwd, primaryPath) {  const dir = entry.path
@@ -249,9 +253,10 @@ async function checkoutState(entry, base, sessionCwd, primaryPath) {  const dir 
     headFull: entry.head,
     subject: '',
     when: '',
-    ahead: 0,
-    aheadRaw: 0,
-    behind: 0,
+    ahead: { files: 0, added: 0, deleted: 0, net: 0 },
+    behind: { files: 0, added: 0, deleted: 0, net: 0 },
+    aheadCommits: 0,
+    behindCommits: 0,
     committed: { files: 0, added: 0, deleted: 0, net: 0 },
     dirty: { files: 0, added: 0, deleted: 0, net: 0, untracked: 0 },
     instances: { exists: false, names: [], note: '未建实例（run/ 未生成）' },
@@ -272,19 +277,17 @@ async function checkoutState(entry, base, sessionCwd, primaryPath) {  const dir 
     if (lr.ok) {
       const m = /^(\d+)\s+(\d+)$/u.exec(lr.out.trim())
       if (m) {
-        out.behind = Number(m[1])
-        out.aheadRaw = Number(m[2])
-        // 领先只算「真正待合入的改动」：同步用的 --no-ff 合并提交、
-        // 以及已经用别的 sha 进到 base 的等价补丁都不算 —— 否则会出现
-        // 「领先 1、点合并进去却什么都没有」。
-        const pending = await pendingCommitCount(dir, base, out.headFull)
-        out.ahead = pending === null ? out.aheadRaw : pending
+        out.behindCommits = Number(m[1])
+        out.aheadCommits = Number(m[2])
       }
     }
-    if (out.ahead > 0) {
-      const ds = await runGit(dir, ['diff', '--shortstat', `${base}...${out.headFull}`])
-      if (ds.ok) out.committed = parseShortstat(ds.out)
+    const ahead = await contentDiff(dir, base, out.headFull)
+    if (ahead) {
+      out.ahead = ahead
+      out.committed = ahead
     }
+    const behind = await contentDiff(dir, out.headFull, base)
+    if (behind) out.behind = behind
   }
 
   // -uall：把未跟踪目录拆成文件，才能数它们的行数；只报目录名的话永远只知道「有 1 个未跟踪」
@@ -1264,6 +1267,7 @@ async function mergePreview(sourcePath, config) {
   const countRes = await runGit(repoRoot, ['rev-list', '--count', `${target.branch}..${source.branch}`])
   const commits = Number(countRes.out.trim() || 0)
   const diff = await runGit(repoRoot, ['diff', '--shortstat', `${target.branch}...${source.branch}`])
+  const files = parseShortstat(diff.out)
   const conflicts = commits > 0 ? await conflictFiles(repoRoot, target.branch, source.branch) : []
 
   // design 走真正的三方合并：base=设计库上次状态，ours=主检出，theirs=源检出。
@@ -1271,8 +1275,9 @@ async function mergePreview(sourcePath, config) {
   const design = designMergePlan(target.path, source.path)
   const designConflict = design.conflict.length > 0
   // 不再因为主检出有未提交改动就直接判死：交给 git，撞了它会拒绝且不碰你的改动
-  const blocked = commits === 0
-    ? `分支 ${source.branch} 没有超出 ${target.branch} 的提交`
+  // 判「没什么可合」看内容，不看提交条数：内容一样就不该提示有东西要合。
+  const blocked = files.files === 0
+    ? `分支 ${source.branch} 和 ${target.branch} 的内容已经一样，没有待合入的改动`
     : (conflicts.length > 0
       ? `预演发现 ${conflicts.length} 个代码冲突文件`
       : (designConflict ? `预演发现 ${design.conflict.length} 个 design 冲突文件：${design.conflict.slice(0, 4).join('、')}` : null))
@@ -1292,7 +1297,7 @@ async function mergePreview(sourcePath, config) {
     sourceBranch: source.branch,
     targetBranch: target.branch,
     commits,
-    files: parseShortstat(diff.out),
+    files,
     conflicts,
     design: {
       update: design.update.length,
@@ -1676,8 +1681,11 @@ export function apply(ctx, config = {}) {
               const status = await runGit(entry.path, ['status', '--porcelain'])
               const { tracked } = splitStatus(status.out)
               const dirty = tracked.length
-              const behind = Number((await runGit(root, ['rev-list', '--count', `${entry.branch}..${upstream}`])).out.trim() || 0)
-              if (behind === 0) throw new Error(`分支已经跟 ${upstream} 一致，没有要合的提交`)
+              const behindCommits = Number((await runGit(root, ['rev-list', '--count', `${entry.branch}..${upstream}`])).out.trim() || 0)
+              // 落后多少按真实内容算：主线多出来的那部分内容，而不是提交条数
+              const behind = await contentDiff(root, entry.branch, upstream)
+              if (behindCommits === 0) throw new Error(`分支已经跟 ${upstream} 一致，没有要合的提交`)
+              if (behind && behind.files === 0) throw new Error(`分支内容已经跟 ${upstream} 一样，没有要合的改动`)
 
               const conflicts = await conflictFiles(root, entry.branch, upstream)
               if (conflicts.length > 0) {
@@ -1712,7 +1720,7 @@ export function apply(ctx, config = {}) {
                 design = { error: String(error?.message ?? error) }
               }
               invalidateState(cache)
-              return ok(res, { behind, branch: entry.branch, upstream, design })
+              return ok(res, { behind, behindCommits, branch: entry.branch, upstream, design })
             }
 
             if (op === 'seed-checkout') {

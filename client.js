@@ -138,8 +138,7 @@ window.__ModuleLoader__.load({
       merge: '合并',
       merging: '合并中…',
       mergeTip: '把这条分支整块合并进主线（git merge --no-ff）',
-      mergeNothing: '没有待合入的改动（把主线并进来的同步合并提交不算）',
-      aheadRawNote: '领先只算真正待合入的改动；括号里是额外的同步合并提交数',
+      mergeNothing: '内容已经一样，没有待合入的改动',
       mergeTitle: '合并确认',
       mergeFromAgent: '由 Agent 发起',
       mergeSource: '源分支',
@@ -244,8 +243,7 @@ window.__ModuleLoader__.load({
       merge: 'Merge',
       merging: 'Merging…',
       mergeTip: 'Merge this whole branch into the primary checkout (git merge --no-ff)',
-      mergeNothing: 'Nothing pending to merge (sync-merge commits do not count)',
-      aheadRawNote: 'Ahead counts only pending changes; the bracket is extra sync-merge commits',
+      mergeNothing: 'Content is identical; nothing pending to merge',
       mergeTitle: 'Confirm merge',
       mergeFromAgent: 'Requested by the agent',
       mergeSource: 'Source',
@@ -388,6 +386,22 @@ window.__ModuleLoader__.load({
         h('span', { className: 'wtb-del' }, `−${deleted}`))
     }
 
+    /** 内容量的简写：文件数 + 增删行。领先/落后现在按内容算，不再按提交条数。 */
+    function contentStat(stat, t) {
+      const files = stat?.files ?? 0
+      if (files === 0) return '—'
+      return h('span', null,
+        `${files} ${t('files')} `,
+        delta(stat.added ?? 0, stat.deleted ?? 0))
+    }
+
+    /** contentStat 的纯文本版（tooltip 里用）。 */
+    function contentStatText(stat, t) {
+      const files = stat?.files ?? 0
+      if (files === 0) return '—'
+      return `${files} ${t('files')} +${stat.added ?? 0} −${stat.deleted ?? 0}`
+    }
+
     function tooltipFor(node, checkout, t) {
       const lines = [`${node.sha}  ${node.subject}`]
       if (node.refs.length > 0) lines.push(`${t('refs')}: ${node.refs.join(', ')}`)
@@ -401,7 +415,7 @@ window.__ModuleLoader__.load({
       if (checkout) {
         const dirty = checkout.dirty.files > 0 || checkout.dirty.untracked > 0
         lines.push(`${t('checkout')}: ${checkout.name} (${checkout.branch})`)
-        lines.push(`${t('ahead')} ${checkout.ahead} · ${t('behind')} ${checkout.behind}${dirty ? ' · ' + t('dirty') : ''}`)
+        lines.push(`${t('ahead')} ${contentStatText(checkout.ahead, t)} · ${t('behind')} ${contentStatText(checkout.behind, t)}${dirty ? ' · ' + t('dirty') : ''}`)
         lines.push(checkout.path)
       }
       return lines.join('\n')
@@ -569,11 +583,8 @@ window.__ModuleLoader__.load({
               h('span', { className: 'wtb-name', title: item.path }, item.name),
               h('span', { className: 'wtb-branch', title: item.branch }, item.branch),
               h('span', { className: 'wtb-stat' },
-                `${t('ahead')} `, h('b', null, String(item.ahead ?? 0)),
-                item.aheadRaw > (item.ahead ?? 0)
-                  ? h('span', { className: 'wtb-stat', title: t('aheadRawNote') }, ` (+${item.aheadRaw - item.ahead})`)
-                  : null,
-                ` · ${t('behind')} `, h('b', null, String(item.behind ?? 0)))),
+                `${t('ahead')} `, contentStat(item.ahead, t),
+                ` · ${t('behind')} `, contentStat(item.behind, t))),
             detail.length > 0
               ? h('div', { className: 'wtb-row-line wtb-stat' }, detail)
               : h('div', { className: 'wtb-row-line wtb-stat' }, `${t('committed')} — · ${t('dirty')} ${t('clean')}`)),
@@ -582,8 +593,8 @@ window.__ModuleLoader__.load({
             : h('button', {
               type: 'button',
               className: 'wtb-btn',
-              title: item.ahead > 0 ? t('mergeTip') : t('mergeNothing'),
-              disabled: busy !== '' || item.ahead === 0,
+              title: (item.ahead?.files ?? 0) > 0 ? t('mergeTip') : t('mergeNothing'),
+              disabled: busy !== '' || (item.ahead?.files ?? 0) === 0,
               onClick: (event) => { event.stopPropagation(); onMerge(item.path) },
             }, busy === 'merge:' + item.path ? t('merging') : t('merge')),
           h('button', {
@@ -633,7 +644,7 @@ window.__ModuleLoader__.load({
               onClick: (event) => { event.stopPropagation(); onCommitDesign(item.path) },
             }, busy === 'design:' + item.path ? t('committingDesign') : t('commitDesign'))
             : null,
-          !item.primary && item.behind > 0
+          !item.primary && (item.behind?.files ?? 0) > 0
             ? h('button', {
               key: 'sync-branch',
               type: 'button',
@@ -641,7 +652,7 @@ window.__ModuleLoader__.load({
               disabled: busy !== '',
               title: t('syncBranchTip'),
               onClick: (event) => { event.stopPropagation(); onSyncBranch(item.path) },
-            }, busy === 'sync:' + item.path ? t('syncingBranch') : `${t('syncBranch')}（${item.behind}）`)
+            }, busy === 'sync:' + item.path ? t('syncingBranch') : `${t('syncBranch')}（${item.behind.files}）`)
             : null)
           : null)
     }
@@ -654,7 +665,6 @@ window.__ModuleLoader__.load({
       const rows = [
         [t('mergeSource'), preview.sourceBranch],
         [t('mergeTarget'), preview.targetBranch],
-        [t('mergeCommits'), String(preview.commits)],
         [t('mergeFiles'), `${files.files} ${t('files')}  +${files.added} −${files.deleted}`],
         [t('mergeConflicts'), (preview.conflicts ?? []).length > 0 ? preview.conflicts.join('、') : t('mergeNone')],
         [t('mergeDrift'), (preview.ignoredDrift ?? []).length > 0 ? preview.ignoredDrift.slice(0, 8).join('、') : t('mergeNone')],
@@ -1012,14 +1022,18 @@ window.__ModuleLoader__.load({
               ? `；design 有 ${design.conflict.length} 个冲突没动`
               : `；design 跟上 ${design.applied ?? 0} 个文件`)
             : ''
-          setNotice(`已把 ${result?.upstream ?? 'main'} 合进 ${result?.branch ?? ''}（${result?.behind ?? 0} 个提交）${extra}`)
+          const behind = result?.behind
+          const behindText = behind?.files > 0
+            ? `${behind.files} ${t('files')} +${behind.added} −${behind.deleted}`
+            : `${result?.behindCommits ?? 0} ${t('mergeCommits')}`
+          setNotice(`已把 ${result?.upstream ?? 'main'} 合进 ${result?.branch ?? ''}（${behindText}）${extra}`)
           await reload(true)
         } catch (failure) {
           setError(String(failure?.message ?? failure))
         } finally {
           setBusy('')
         }
-      }, [sessionId, reload])
+      }, [sessionId, reload, t])
 
       const onCommitDesign = useCallback(async (target) => {
         if (!target) return
