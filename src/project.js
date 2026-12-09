@@ -15,6 +15,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { listInstances, newestJar, launchClient } from './adapter-mc.js'
+import { DEFAULT_PRIVATE_DOCS, DEFAULT_STORE_DIR } from './design-store.js'
 
 export const PROFILE_IDS = ['auto', 'generic', 'mc']
 
@@ -66,13 +67,13 @@ export function resolveProfile(repoRoot, configured) {
 /** 私有文档目录名：每个检出各有一份、git 合并不了的那份。 */
 export function privateDocsName(config) {
   const value = String(config?.privateDocs ?? '').trim()
-  return value === '' ? 'design' : value.replace(/[\\/]/gu, '').slice(0, 40)
+  return value === '' ? DEFAULT_PRIVATE_DOCS : value.replace(/[\\/]/gu, '').slice(0, 40)
 }
 
 /** 私有文档的内层 git 仓库目录名。 */
 export function storeDirName(config) {
   const value = String(config?.storeDir ?? '').trim()
-  return value === '' ? '.design-store' : value.replace(/[\\/]/gu, '').slice(0, 40)
+  return value === '' ? DEFAULT_STORE_DIR : value.replace(/[\\/]/gu, '').slice(0, 40)
 }
 
 /** 一次算齐：形态 + 目录布局。 */
