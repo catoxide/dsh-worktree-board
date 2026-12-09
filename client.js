@@ -72,7 +72,6 @@ window.__ModuleLoader__.load({
       base: '基线',
       ahead: '领先',
       behind: '落后',
-      committed: '已提交',
       dirty: '未提交',
       clean: '干净',
       untracked: '未跟踪',
@@ -151,7 +150,7 @@ window.__ModuleLoader__.load({
       mergeWhyNotAncestor: '目标不是源的祖先，快进不了',
       mergeWhyConflicts: '有代码冲突',
       mergeWhyDesignConflict: 'design 有冲突文件',
-      mergeWhyDirtySource: '源检出有未提交改动，变基不了',      mergeNothing: '内容已经一样，没有待合入的改动',
+      mergeWhyDirtySource: '源检出有未提交改动，变基不了',
       mergeTitle: '合并确认',
       mergeFromAgent: '由 Agent 发起',
       mergeSource: '源分支',
@@ -190,7 +189,6 @@ window.__ModuleLoader__.load({
       base: 'base',
       ahead: 'ahead',
       behind: 'behind',
-      committed: 'committed',
       dirty: 'uncommitted',
       clean: 'clean',
       untracked: 'untracked',
@@ -270,7 +268,6 @@ window.__ModuleLoader__.load({
       mergeWhyConflicts: 'code conflicts',
       mergeWhyDesignConflict: 'design files conflict',
       mergeWhyDirtySource: 'source checkout has uncommitted changes',
-      mergeNothing: 'Content is identical; nothing pending to merge',
       mergeTitle: 'Confirm merge',
       mergeFromAgent: 'Requested by the agent',
       mergeSource: 'Source',
@@ -371,7 +368,7 @@ window.__ModuleLoader__.load({
 .wtb-item { display:flex; flex-direction:column; }
 .wtb-detail { display:flex; flex-direction:column; gap:2px; padding:4px 12px 8px 14px; border-left:2px solid var(--dsw-alias-border-l1); margin:0 12px 4px 10px; max-height:240px; overflow:auto; }
 .wtb-detail-row { display:flex; gap:8px; font-size:11px; line-height:1.5; }
-.wtb-detail-k { flex:0 0 56px; color:var(--dsw-alias-label-secondary); }
+.wtb-detail-k { flex:0 0 76px; color:var(--dsw-alias-label-secondary); }
 .wtb-detail-v { flex:1; min-width:0; word-break:break-all; font-family:var(--dsw-alias-font-mono, monospace); color:var(--dsw-alias-label-primary); }.wtb-tabs { display:flex; gap:4px; margin-left:auto; }
 .wtb-tab { font-size:10.5px; padding:1px 7px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1); background:transparent; color:var(--dsw-alias-label-secondary); cursor:pointer; }
 .wtb-tab-on { color:var(--dsw-alias-label-primary); border-color:var(--dsw-alias-label-primary); font-weight:600; }
@@ -453,7 +450,7 @@ window.__ModuleLoader__.load({
 
     /** 一行提交：左边 SVG 泳道图（圆点 / 竖线 / 合流曲线），右边 sha + 标题 + 分支标签。 */
     function GraphRow(props) {
-      const { node, laneCount, t, bySha, byBranch, onEnter, onSelect, selected } = props
+      const { node, laneCount, guideLanes, t, bySha, byBranch, onEnter, onSelect, selected } = props
       const checkout = node.sha ? bySha.get(node.sha) : undefined
       const dirty = checkout && (checkout.dirty.files > 0 || checkout.dirty.untracked > 0)
       const color = laneColor(node.lane)
@@ -461,6 +458,16 @@ window.__ModuleLoader__.load({
       const cy = ROW_H / 2
 
       const shapes = []
+      // 泳道轨道：每条用到的泳道在整张图上都留一条极淡的竖线，
+      // 眼睛才能一路跟下去 —— 断断续续的线看着像几条互不相干的线。
+      for (const lane of guideLanes ?? []) {
+        if (lane === node.lane) continue
+        shapes.push(h('line', {
+          key: `guide${lane}`,
+          x1: laneX(lane), y1: 0, x2: laneX(lane), y2: ROW_H,
+          stroke: 'var(--dsw-alias-border-l1)', strokeWidth: 1,
+        }))
+      }
       const incoming = node.incoming ?? []
       // 贯穿本行的其它泳道（并进来的那几条改成在本行收线）
       for (const lane of node.used) {
@@ -548,9 +555,8 @@ window.__ModuleLoader__.load({
       const canLaunch = kind === 'mc'
       const disabled = busy !== '' || item.current
       const detail = []
-      if (item.committed.files > 0) {
-        detail.push(h('span', { key: 'c' }, `${t('committed')} ${item.committed.files} ${t('files')} `, delta(item.committed.added, item.committed.deleted)))
-      }
+      // 「已提交」和「领先」是同一个数（都按真实内容算），行里只留一份，
+      // 另一份放到展开的详情里，免得两个数字并排看着像两回事。
       if (item.dirty.files > 0) {
         detail.push(h('span', { key: 'd', className: 'wtb-dirty' }, `${t('dirty')} ${item.dirty.files} ${t('files')} `, delta(item.dirty.added, item.dirty.deleted)))
       }
@@ -574,6 +580,14 @@ window.__ModuleLoader__.load({
       }
       const [open, setOpen] = useState(false)
       const rows = []
+      rows.push([t('pathLabel'), item.path])
+      rows.push([t('headLabel'), `${item.headFull ?? ''} ${item.when ?? ''} ${item.subject ?? ''}`.trim()])
+      // 行里已经写着领先/落后（都按真实内容算），详情里补的是工作树本身的状态。
+      // 「已提交」和「领先」是同一个数，换个标签再写一遍只会让人以为两回事。
+      rows.push([t('dirty'), contentStatText(item.dirty, t)])
+      if (item.dirty.untracked > 0) {
+        rows.push([t('untracked'), `${item.dirty.untracked} ${t('files')}${item.dirty.newAdded > 0 ? ` +${item.dirty.newAdded}` : ''}`])
+      }
       if (item.design) {
         rows.push([t('designName'), item.design.present
           ? `${item.design.files} ${t('files')} · ${item.design.pending > 0 ? `${t('designPending')} ${item.design.pending}` : t('designSynced')}`
@@ -582,8 +596,6 @@ window.__ModuleLoader__.load({
       if (!item.primary && Array.isArray(item.shared) && item.shared.length > 0) {
         rows.push([t('sharedTitle'), item.shared.map((entry) => `${entry.name}${entry.linked ? ' ✓' : ' ✗'}`).join('、')])
       }
-      rows.push([t('pathLabel'), item.path])
-      rows.push([t('headLabel'), `${item.headFull ?? ''} ${item.when ?? ''} ${item.subject ?? ''}`.trim()])
       if (item.instances?.note) rows.push([t('instanceLabel'), item.instances.note])
       if (item.jar) rows.push([t('jarLabel'), item.jar.latest ?? ''])
       if (launch?.logFile) rows.push([t('logLabel'), launch.logFile])
@@ -621,14 +633,15 @@ window.__ModuleLoader__.load({
                 ` · ${t('behind')} `, contentStat(item.behind, t))),
             detail.length > 0
               ? h('div', { className: 'wtb-row-line wtb-stat' }, detail)
-              : h('div', { className: 'wtb-row-line wtb-stat' }, `${t('committed')} — · ${t('dirty')} ${t('clean')}`)),
-          item.primary
+              : h('div', { className: 'wtb-row-line wtb-stat wtb-ok' }, t('clean'))),
+          // 没什么可合的时候不摆这个按钮：摆一个永远点不动的按钮只会让人以为坏了
+          item.primary || (item.ahead?.files ?? 0) === 0
             ? null
             : h('button', {
               type: 'button',
               className: 'wtb-btn',
-              title: (item.ahead?.files ?? 0) > 0 ? t('mergeTip') : t('mergeNothing'),
-              disabled: busy !== '' || (item.ahead?.files ?? 0) === 0,
+              title: t('mergeTip'),
+              disabled: busy !== '',
               onClick: (event) => { event.stopPropagation(); onMerge(item.path) },
             }, busy === 'merge:' + item.path ? t('merging') : t('merge')),
           h('button', {
@@ -1169,6 +1182,16 @@ window.__ModuleLoader__.load({
       const refs = state?.refs ?? []
       const nodes = state?.graph?.nodes ?? []
       const laneCount = Math.max(1, state?.graph?.laneCount ?? 1)
+      // 全图用到的泳道序号：每条都在整张图上留一条淡轨道，方便一路跟下去
+      const guideLanes = useMemo(() => {
+        const used = new Set()
+        for (const node of nodes) {
+          for (const lane of node.used ?? []) used.add(lane)
+          for (const edge of node.edges ?? []) used.add(edge.lane)
+          for (const lane of node.incoming ?? []) used.add(lane)
+        }
+        return [...used].sort((a, b) => a - b)
+      }, [nodes])
       const bySha = useMemo(() => {
         const map = new Map()
         for (const item of checkouts) if (item.head) map.set(item.head, item)
@@ -1237,7 +1260,7 @@ window.__ModuleLoader__.load({
                 ? h('div', { className: 'wtb-empty' }, t(Array.isArray(state?.graph?.nodes) ? 'noGraph' : 'staleBackend'))
                 : nodes.map((node, index) => h(GraphRow, {
                   key: `${node.sha}-${index}`,
-                  node, laneCount, t, bySha, byBranch, onEnter,
+                  node, laneCount, guideLanes, t, bySha, byBranch, onEnter,
                   onSelect: selectBase,
                   selected: base?.value === node.sha,
                 })))
