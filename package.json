@@ -6,6 +6,9 @@
   "icon": "icon.svg",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -16,6 +19,7 @@
   "files": [
     "index.js",
     "client.js",
+    "src/**",
     "rename-window.ps1",
     "cordis.patch.yml",
     "locale/*.json",
