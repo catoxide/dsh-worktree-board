@@ -59,6 +59,10 @@ One YAML file per plugin lives in `data/plugins/`; the repository README and the
 are generated from it. The package declares `dsh.bundle` + `cordis.patch.yml`, which is what
 makes it installable, and the repository needs the `dsh-plugin` topic for discovery.
 
+This repo's own entry is kept at `docs/market-entry.yml` — it is byte-identical to the file
+submitted to the catalog, so a resubmission copies it as-is. The catalog refuses comments in
+that file, so this copy carries none either.
+
 ## Attribution / 归属
 
 Parts of this project are derived from
