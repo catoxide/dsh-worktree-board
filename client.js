@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const KIND = 'worktree-board'
     const TAB_ID = 'dsh-worktree-board'
     const NS = 'worktreeBoard'
-    const BUILD = 'v31'
+    const BUILD = 'v32'
     const API_BASE = '/dsh-worktree/api'
     const GATE_HEADER = 'x-dsh-worktree-board'
 
@@ -108,6 +108,8 @@ window.__ModuleLoader__.load({
       headLabel: 'HEAD',
       instanceLabel: '实例',
       jarLabel: '产物',
+      kindMc: 'Minecraft',
+      kindGeneric: '通用',
       logLabel: '日志',
       detailTip: '展开这个检出的详细信息',
       seedDesign: '补铺 design/',
@@ -224,6 +226,8 @@ window.__ModuleLoader__.load({
       headLabel: 'HEAD',
       instanceLabel: 'Instances',
       jarLabel: 'Artifact',
+      kindMc: 'Minecraft',
+      kindGeneric: 'Generic',
       logLabel: 'Log',
       detailTip: 'Show details for this checkout',
       seedDesign: 'Seed design/',
@@ -538,8 +542,10 @@ window.__ModuleLoader__.load({
     }
 
     function CheckoutRow(props) {
-      const { item, t, busy, launch, onEnter, onMerge, onLaunch, onStop, onDiscard, onSeedCheckout, onCommitDesign, onSyncBranch, onSelect, selected } = props
+      const { item, t, busy, launch, kind, onEnter, onMerge, onLaunch, onStop, onDiscard, onSeedCheckout, onCommitDesign, onSyncBranch, onSelect, selected } = props
       const running = Boolean(launch) && (launch.status === 'building' || launch.status === 'game')
+      // 「打开客户端」只有 MC 工程有：通用形态的仓库没有可启动的东西，藏起来比留个坏按钮强
+      const canLaunch = kind === 'mc'
       const disabled = busy !== '' || item.current
       const detail = []
       if (item.committed.files > 0) {
@@ -589,21 +595,23 @@ window.__ModuleLoader__.load({
           title: item.branch && item.branch !== '(detached)' ? `点一下用 ${item.branch} 作为新检出起点` : '',
           onClick: () => { if (item.branch && item.branch !== '(detached)') onSelect(item.branch) },
         },
-          running
-            ? h('button', {
-              type: 'button',
-              className: 'wtb-btn wtb-btn-open',
-              title: `停止客户端（pid ${launch.pid}）`,
-              disabled: busy !== '',
-              onClick: (event) => { event.stopPropagation(); onStop(item.path) },
-            }, busy === 'stop:' + item.path ? t('stopping') : t('stop'))
-            : h('button', {
-              type: 'button',
-              className: 'wtb-btn wtb-btn-open',
-              title: t('launchTip'),
-              disabled: busy !== '',
-              onClick: (event) => { event.stopPropagation(); onLaunch(item.path) },
-            }, busy === 'launch:' + item.path ? t('launching') : h('span', null, h('span', { className: 'wtb-icon' }, '▶'), ' ', t('launch'))),
+          !canLaunch
+            ? null
+            : running
+              ? h('button', {
+                type: 'button',
+                className: 'wtb-btn wtb-btn-open',
+                title: `停止客户端（pid ${launch.pid}）`,
+                disabled: busy !== '',
+                onClick: (event) => { event.stopPropagation(); onStop(item.path) },
+              }, busy === 'stop:' + item.path ? t('stopping') : t('stop'))
+              : h('button', {
+                type: 'button',
+                className: 'wtb-btn wtb-btn-open',
+                title: t('launchTip'),
+                disabled: busy !== '',
+                onClick: (event) => { event.stopPropagation(); onLaunch(item.path) },
+              }, busy === 'launch:' + item.path ? t('launching') : h('span', null, h('span', { className: 'wtb-icon' }, '▶'), ' ', t('launch'))),
           h('div', { className: 'wtb-row-text' },
             h('div', { className: 'wtb-row-line' },
               h('span', { className: 'wtb-name', title: item.path }, item.name),
@@ -1182,7 +1190,7 @@ window.__ModuleLoader__.load({
         return map
       }, [checkouts])
       const subtitle = state?.repo?.root
-        ? `${state.repo.root} · ${t('base')} ${state.repo.base ?? '—'} @ ${state.repo.baseHead ?? '—'}`
+        ? `${state.repo.root} · ${t(state?.kind === 'mc' ? 'kindMc' : 'kindGeneric')} · ${t('base')} ${state.repo.base ?? '—'} @ ${state.repo.baseHead ?? '—'}`
         : ''
 
       return h('div', { className: 'wtb-root' },
@@ -1253,6 +1261,7 @@ window.__ModuleLoader__.load({
           state?.repo?.root && checkouts.length > 1
             ? h('div', { className: 'wtb-rows' }, checkouts.map((item) => h(CheckoutRow, {
               key: item.path, item, t, busy, onEnter, onMerge, onLaunch, onStop, onDiscard, onSeedCheckout, onCommitDesign, onSyncBranch,
+              kind: state?.kind ?? 'generic',
               launch: launches[String(item.path).toLowerCase()] ?? null,
               onSelect: selectBase,
               selected: base?.value === item.branch,
