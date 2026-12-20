@@ -151,9 +151,13 @@ In `cordis.patch.yml`:
 
 ## Security boundaries
 
+- Every route first passes the host's route admission (`ctx.connection.requestRejection`): the
+  Host/Origin fence and the browser login state gate every caller, the same admission the
+  composition's own route-bearing plugins use.
 - The panel API is reachable only from a loopback page (`127.0.0.1`, `localhost`, `[::1]`) on the
   host's expected port, with a custom request header and a matching `Origin`. A remote page cannot
-  borrow the channel.
+  borrow the channel. The loopback gate is the second layer, and also the fallback on hosts that
+  do not provide the `connection` service (DSH < 0.2.2-rc.3).
 - Requests must be `application/json` and are size-capped.
 - "Enter" only ever moves to a checkout that is already registered in this repository — never to an
   arbitrary path.

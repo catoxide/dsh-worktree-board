@@ -8,7 +8,8 @@
  *   POST /dsh-worktree/api/action               { session, op: 'enter' | 'create', ... }
  *
  * 约束：
- * - 只接受本机回环页面的请求（自定义请求头 + Host/Origin 校验），别的网页不能借道切目录；
+ * - 每个路由先过宿主路由准入（connection.requestRejection：Host/Origin 栅栏 + 浏览器登录态），
+ *   再落回本机的回环门禁（自定义请求头 + Host/Origin 校验）；别的网页不能借道切目录；
  * - 切目录只允许切到「本仓库已登记的检出」，不接受任意路径；
  * - 副作用全部走宿主服务：ctx.workingDirectory.set / ctx.worktrees.create，
  *   和 Agent 的 working_directory / create_worktree 工具是同一套实现。
@@ -48,7 +49,6 @@ import {
   linkSharedDir,
   listFilesDeep,
   storeGit,
-  unlinkSharedDir,
 } from './src/design-store.js'
 import {
   checkoutIdFor,
@@ -64,7 +64,7 @@ export const name = 'worktree-board'
 export const inject = ['webServer', 'workingDirectory', 'agents', 'tools']
 
 // 导出给测试用：合并执行器要能在真仓库上跑一遍才算数（面板的 exports 映射里没有它们）
-export { mergeCheckouts, mergePreview }
+export { admissionRejection, createCheckout, discardCheckout, mergeCheckouts, mergePreview }
 
 const BUNDLE_DIR = path.dirname(fileURLToPath(import.meta.url))
 
@@ -416,6 +416,16 @@ async function createCheckout(ctx, sessionId, name, from, config) {
   if (branchExists.ok) throw new Error(`分支已存在：${branch}`)
 
   const base = typeof from === 'string' && from !== '' ? from : 'HEAD'
+  // 起点先自己验一遍：git 那句 "invalid reference" 什么线索都不给，
+  // 而这个错多半是「起点分支已经被丢掉了」—— 把现有分支和相近的摆出来才看得懂。
+  if (!(await refExists(repoRoot, base))) {
+    const names = (await listRefs(repoRoot)).map((ref) => ref.name)
+    const near = names.filter((name) => name.startsWith(base) || base.startsWith(name)).slice(0, 5)
+    throw new Error(
+      `起点 ${base} 不存在${near.length > 0 ? `（相近的：${near.join('、')}）` : ''}。`
+      + `现有分支：${names.slice(0, 12).join('、') || '（没有）'}`,
+    )
+  }
   const add = await runGit(repoRoot, ['worktree', 'add', '-b', branch, targetPath, base])
   if (!add.ok) throw new Error(`git worktree add 失败：${add.err || add.out}`)
 
@@ -489,7 +499,14 @@ async function discardPreview(sourcePath) {
   }
 }
 
-async function discardCheckout(ctx, sessionId, sourcePath, config) {
+async function discardCheckout(ctx, sessionId, sourcePath) {
+  const steps = []
+  const timed = async (step, action) => {
+    const at = Date.now()
+    const value = await action()
+    steps.push({ step, ms: Date.now() - at })
+    return value
+  }
   const repoRoot = await findRepo(sourcePath)
   if (repoRoot === null) throw new Error(`不是 git 检出：${sourcePath}`)
   const entries = await listWorktrees(repoRoot)
@@ -497,7 +514,6 @@ async function discardCheckout(ctx, sessionId, sourcePath, config) {
   const entry = entries.find((item) => samePath(item.path, sourcePath))
   if (!entry) throw new Error('不在本仓库的检出列表里')
   if (target && samePath(target.path, entry.path)) throw new Error('主检出不能丢弃')
-  const layout = resolveLayout(repoRoot, config)
 
   // 会话自己的 cwd 就在这个检出里时，先把它挪回主检出：
   // Windows 删不掉正在被当作工作目录的文件夹，否则必然 Permission denied。
@@ -518,45 +534,36 @@ async function discardCheckout(ctx, sessionId, sourcePath, config) {
   } catch { /* 挪不动就继续，删目录会失败但会如实报告 */ }
 
   // 面板自己起的客户端先收掉
-  killLaunch(entry.path)
+  await timed('收掉面板起的客户端', () => killLaunch(entry.path))
   // 不是面板起的占用者（IDEA 里跑的游戏、手敲的 gradlew）也要收，否则删目录会 Permission denied
-  const killed = killCheckoutHolders(entry.path)
+  const killed = await timed('收掉占用进程', () => killCheckoutHolders(entry.path))
 
-  // 先拆掉指向主检出的目录联接，绝不能让删除操作顺着链接走；拆不掉就停手，宁可不删
-  for (const name of layout.profile.sharedDirs) {
-    const link = path.join(entry.path, name)
-    if (!fs.existsSync(link)) continue
-    if (!unlinkSharedDir(link)) {
-      throw new Error(`检出里的联接 ${name} 拆不掉（可能被占用），为免误删主检出的资料，先停下：${link}`)
-    }
-  }
+  // 目录自己删，绝不交给 git：git worktree remove 会顺着目录联接把目标目录删光。
+  // Node 的 fs.rm 只摘链接本身，而且全程异步，几个 G 的检出也不会卡住宿主。
+  const cleanup = await timed('删检出目录', () => removeDirNow(entry.path))
 
-  const remove = await runGit(repoRoot, ['worktree', 'remove', '--force', entry.path])
   let warning = null
-  if (!remove.ok) {
-    // 目录被占用时 git 会先注销条目再删失败：补 prune，再自己重试删目录
-    await runGit(repoRoot, ['worktree', 'prune'])
-    const cleanup = removeDirNow(entry.path)
-    if (!cleanup.gone) {
-      const left = cleanup.leftover.length > 0 ? `（还占着：${cleanup.leftover.slice(0, 3).join('、')}）` : ''
-      warning = `分支已删、检出已注销，但目录删不掉${left}：${remove.err || remove.out}。`
-        + '多半还有进程把它当工作目录（终端/IDE 里的 shell）；关掉后手动删掉这个目录即可：' + entry.path
-    }
+  if (!cleanup.gone) {
+    const left = cleanup.leftover.length > 0 ? `（还占着：${cleanup.leftover.slice(0, 3).join('、')}）` : ''
+    warning = `检出目录没删干净${left}：${entry.path}。`
+      + '多半还有进程把它当工作目录（终端/IDE 里的 shell）；关掉后手动删掉这个目录即可。'
   }
-  // 分支必须在主检出里删：repoRoot 对 worktree 就是它自己的路径，目录一删
-  // `git -C <已删目录>` 会报 "cannot change to ..."，分支就留在那儿了。
+
+  // 注销条目和删分支都从主检出发令：检出目录已经没了，git -C <已删目录> 只会报 cannot change to
   const anchor = target?.path && fs.existsSync(target.path) ? target.path : null
   let branchDeleted = false
-  if (entry.branch && entry.branch !== '(detached)') {
-    const del = anchor
-      ? await runGit(anchor, ['branch', '-D', entry.branch])
-      : { ok: false, err: '主检出不可用' }
-    branchDeleted = del.ok
-    if (!del.ok) {
-      // 目录已经没了，抛错会让人以为整件事失败；把残局说清楚就行
-      await runGit(repoRoot, ['worktree', 'prune']).catch(() => {})
-      const reason = `删分支 ${entry.branch} 失败：${del.err || del.out}`
-      warning = warning ? `${warning}；另外${reason}` : `检出已移除，但${reason}`
+  if (anchor === null) {
+    warning = warning ? `${warning}；主检出不可用，检出条目和分支都还留着` : '主检出不可用，检出条目和分支都还留着'
+  } else {
+    await timed('注销检出条目', () => runGit(anchor, ['worktree', 'prune']))
+    if (entry.branch && entry.branch !== '(detached)') {
+      const del = await timed('删分支', () => runGit(anchor, ['branch', '-D', entry.branch]))
+      branchDeleted = del.ok
+      if (!del.ok) {
+        // 目录已经没了，抛错会让人以为整件事失败；把残局说清楚就行
+        const reason = `删分支 ${entry.branch} 失败：${del.err || del.out}`
+        warning = warning ? `${warning}；另外${reason}` : `检出已移除，但${reason}`
+      }
     }
   }
   try {
@@ -567,7 +574,10 @@ async function discardCheckout(ctx, sessionId, sourcePath, config) {
       writeNames(baseDir, names)
     }
   } catch { /* 标签清不掉不影响结果 */ }
-  return { path: entry.path, name: displayForPath(entry.path), branch: entry.branch, branchDeleted, warning, killed, movedOut, dirGone: !fs.existsSync(entry.path) }
+  return {
+    path: entry.path, name: displayForPath(entry.path), branch: entry.branch, branchDeleted,
+    warning, killed, movedOut, steps, dirGone: cleanup.gone,
+  }
 }
 
 /**
@@ -826,6 +836,22 @@ function allowed(req, expectedPort) {
   }
 }
 
+/**
+ * 宿主路由准入：把请求交给组合里的 connection 服务裁决 —— Host/Origin 栅栏
+ * （挡 DNS rebinding 和跨站调用）加浏览器登录态，拒绝时返回 401/403，放行返回
+ * undefined。DSH 组合里 open-in-app 这类带路由的插件用的就是同一道准入。
+ *
+ * 组合里没有 connection 服务（或宿主旧到还没有 requestRejection）时返回
+ * undefined，由调用方落回 allowed() 的回环门禁 —— 那是这套路由在老宿主上的
+ * 原有安全模型。只要宿主提供 connection，准入就是强制的，不存在绕过路径。
+ */
+function admissionRejection(ctx, req) {
+  const connection = ctx.get('connection')
+  if (connection === undefined || connection === null) return undefined
+  if (typeof connection.requestRejection !== 'function') return undefined
+  return connection.requestRejection(req)
+}
+
 function sendJson(res, status, body) {
   try {
     if (res.writableEnded === true || res.destroyed === true) return
@@ -913,6 +939,8 @@ export function apply(ctx, config = {}) {
         path: `${API_BASE}/state`,
         handler: async (req, res) => {
           try {
+            const rejection = admissionRejection(ctx, req)
+            if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: { message: '宿主准入拒绝：未通过 Host/Origin 校验或浏览器登录态' } })
             if (!allowed(req, expectedPort)) return sendJson(res, 403, { ok: false, error: { message: '拒绝非本机回环页面的请求' } })
             const method = String(req.method ?? 'GET').toUpperCase()
             if (method !== 'GET' && method !== 'HEAD') return sendJson(res, 405, { ok: false, error: { message: '只支持 GET' } })
@@ -930,6 +958,8 @@ export function apply(ctx, config = {}) {
         path: `${API_BASE}/action`,
         handler: async (req, res) => {
           try {
+            const rejection = admissionRejection(ctx, req)
+            if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: { message: '宿主准入拒绝：未通过 Host/Origin 校验或浏览器登录态' } })
             if (!allowed(req, expectedPort)) return sendJson(res, 403, { ok: false, error: { message: '拒绝非本机回环页面的请求' } })
             if (String(req.method ?? 'GET').toUpperCase() !== 'POST') return sendJson(res, 405, { ok: false, error: { message: '只支持 POST' } })
             const payload = await readJsonBody(req)
@@ -1018,7 +1048,7 @@ export function apply(ctx, config = {}) {
             if (op === 'stop') {
               const target = String(payload.path ?? '')
               if (target === '') throw new Error('缺少 path')
-              const pid = stopLaunch(target)
+              const pid = await stopLaunch(target)
               if (!pid) throw new Error('这个检出没有由面板启动的客户端')
               return ok(res, { stopped: pid })
             }
@@ -1032,7 +1062,7 @@ export function apply(ctx, config = {}) {
             if (op === 'discard') {
               const source = String(payload.path ?? '')
               if (source === '') throw new Error('缺少 path')
-              const discarded = await discardCheckout(ctx, sessionId, source, config)
+              const discarded = await discardCheckout(ctx, sessionId, source)
               invalidateState(cache)
               return ok(res, discarded)
             }
@@ -1174,6 +1204,8 @@ export function apply(ctx, config = {}) {
         path: `${API_BASE}/pending`,
         handler: (req, res) => {
           try {
+            const rejection = admissionRejection(ctx, req)
+            if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: { message: '宿主准入拒绝：未通过 Host/Origin 校验或浏览器登录态' } })
             if (!allowed(req, expectedPort)) return sendJson(res, 403, { ok: false, error: { message: '拒绝非本机回环页面的请求' } })
             sweepPending()
             ok(res, {

@@ -924,7 +924,7 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy('')
         }
-      }, [name, sessionId, reload])
+      }, [name, base, sessionId, reload])
 
       const onMerge = useCallback(async (target) => {
         if (!target) return
@@ -1049,6 +1049,13 @@ window.__ModuleLoader__.load({
           if (result?.killed) extra.push(`收掉 ${result.killed} 个占用进程`)
           if (result?.movedOut) extra.push('会话目录已切回主检出')
           if (result?.warning) extra.push(result.warning)
+          // 慢就说出慢在哪一步：删几个 G 的检出时，人需要知道它是「在删」而不是「卡死了」
+          const steps = Array.isArray(result?.steps) ? result.steps : []
+          const total = steps.reduce((sum, item) => sum + (item?.ms ?? 0), 0)
+          if (total >= 3000) {
+            const slowest = steps.reduce((a, b) => ((b?.ms ?? 0) > (a?.ms ?? 0) ? b : a), steps[0])
+            extra.push(`耗时 ${(total / 1000).toFixed(1)}s（最慢：${slowest.step} ${(slowest.ms / 1000).toFixed(1)}s）`)
+          }
           const suffix = extra.length > 0 ? `｜${extra.join('；')}` : ''
           setNotice(`已丢弃 ${result?.branch ?? discardModal.path}${suffix}`)
           setDiscardModal(null)

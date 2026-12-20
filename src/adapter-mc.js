@@ -9,8 +9,11 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
+
+const run = promisify(execFile)
 
 /** run/ 下的这些是 NeoForge / Gradle 自己的，不是实例。 */
 const RESERVED_RUN_DIRS = new Set([
@@ -207,17 +210,17 @@ export async function launchClient(checkoutPath, side, displayNameOf) {
 }
 
 /** 停掉由面板启动的客户端；返回 pid（本来就没跑则返回 0）。 */
-export function stopLaunch(checkoutPath) {
+export async function stopLaunch(checkoutPath) {
   const entry = launched.get(checkoutPath.toLowerCase())
   if (!entry) return 0
   try {
-    execFileSync('taskkill', ['/PID', String(entry.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+    await run('taskkill', ['/PID', String(entry.pid), '/T', '/F'], { windowsHide: true })
   } catch { /* 已经退了 */ }
   launched.delete(checkoutPath.toLowerCase())
   return entry.pid
 }
 
 /** 丢弃检出前收掉它的客户端（面板起的）。 */
-export function killLaunch(checkoutPath) {
+export async function killLaunch(checkoutPath) {
   return stopLaunch(checkoutPath)
 }

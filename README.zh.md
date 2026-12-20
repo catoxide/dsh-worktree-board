@@ -134,8 +134,11 @@ dsh plugin --profile web add /absolute/path/to/dsh-worktree-board
 
 ## 安全边界
 
+- 每个路由先过宿主的路由准入（`ctx.connection.requestRejection`）：Host/Origin 栅栏加浏览器登录态，
+  和组合里自带路由的插件用的是同一道门。
 - 面板 API 只接受回环页（`127.0.0.1`、`localhost`、`[::1]`）的请求：要落在宿主预期的端口上，
-  带自定义请求头，`Origin` 还得对得上。别的网页借不了这条道。
+  带自定义请求头，`Origin` 还得对得上。别的网页借不了这条道。回环门禁是第二层，也是组合没有
+  `connection` 服务（DSH < 0.2.2-rc.3）时的兜底。
 - 请求必须是 `application/json`，且有大小上限。
 - 「进入」只允许切到**本仓库已登记的检出**，不接受任意路径。
 - 插件不改构建文件、不改工程源码。它的写操作只有：切会话目录、建检出、合并、维护私有文档库。

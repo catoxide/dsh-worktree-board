@@ -13,6 +13,11 @@ This plugin is a local developer tool for the machine running DeepSeek Harness. 
 
 ## Design boundaries / 设计边界
 
+- Every route first passes the host's route admission
+  (`ctx.connection.requestRejection`): the Host/Origin fence plus browser login
+  state, the same admission the composition's own route-bearing plugins use. On
+  hosts without the `connection` service (DSH < 0.2.2-rc.3) the loopback gate
+  below is the security model, as before.
 - The panel API is reachable only from a loopback page (`127.0.0.1`, `localhost`, `[::1]`) on the
   Host's expected port + a custom request header, and the `Origin` has to match the `Host`.
   Remote entries such as dsh-pocket cannot call it.
