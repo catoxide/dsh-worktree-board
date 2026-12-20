@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.1 — 2026-12-20
+
+### Host route admission
+
+- Every panel route (`/state`, `/action`, `/pending`) now asks the composition's
+  `connection` service for a rejection first (`requestRejection`): the Host/Origin
+  fence plus browser login state gate every caller, the same admission the
+  composition's own route-bearing plugins use.
+- The loopback gate (custom header + `Host`/`Origin` check) stays as a second
+  layer, and is also the fallback for hosts that do not provide the `connection`
+  service or predate `requestRejection` (DSH < 0.2.2-rc.3) — there the plugin
+  keeps its previous security model instead of failing to serve.
+
 ## 1.0.0 — 2026-12-09
 
 First public release.

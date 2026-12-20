@@ -8,7 +8,8 @@
  *   POST /dsh-worktree/api/action               { session, op: 'enter' | 'create', ... }
  *
  * 约束：
- * - 只接受本机回环页面的请求（自定义请求头 + Host/Origin 校验），别的网页不能借道切目录；
+ * - 每个路由先过宿主路由准入（connection.requestRejection：Host/Origin 栅栏 + 浏览器登录态），
+ *   再落回本机的回环门禁（自定义请求头 + Host/Origin 校验）；别的网页不能借道切目录；
  * - 切目录只允许切到「本仓库已登记的检出」，不接受任意路径；
  * - 副作用全部走宿主服务：ctx.workingDirectory.set / ctx.worktrees.create，
  *   和 Agent 的 working_directory / create_worktree 工具是同一套实现。
@@ -63,7 +64,7 @@ export const name = 'worktree-board'
 export const inject = ['webServer', 'workingDirectory', 'agents', 'tools']
 
 // 导出给测试用：合并执行器要能在真仓库上跑一遍才算数（面板的 exports 映射里没有它们）
-export { createCheckout, discardCheckout, mergeCheckouts, mergePreview }
+export { admissionRejection, createCheckout, discardCheckout, mergeCheckouts, mergePreview }
 
 const BUNDLE_DIR = path.dirname(fileURLToPath(import.meta.url))
 
@@ -835,6 +836,22 @@ function allowed(req, expectedPort) {
   }
 }
 
+/**
+ * 宿主路由准入：把请求交给组合里的 connection 服务裁决 —— Host/Origin 栅栏
+ * （挡 DNS rebinding 和跨站调用）加浏览器登录态，拒绝时返回 401/403，放行返回
+ * undefined。DSH 组合里 open-in-app 这类带路由的插件用的就是同一道准入。
+ *
+ * 组合里没有 connection 服务（或宿主旧到还没有 requestRejection）时返回
+ * undefined，由调用方落回 allowed() 的回环门禁 —— 那是这套路由在老宿主上的
+ * 原有安全模型。只要宿主提供 connection，准入就是强制的，不存在绕过路径。
+ */
+function admissionRejection(ctx, req) {
+  const connection = ctx.get('connection')
+  if (connection === undefined || connection === null) return undefined
+  if (typeof connection.requestRejection !== 'function') return undefined
+  return connection.requestRejection(req)
+}
+
 function sendJson(res, status, body) {
   try {
     if (res.writableEnded === true || res.destroyed === true) return
@@ -922,6 +939,8 @@ export function apply(ctx, config = {}) {
         path: `${API_BASE}/state`,
         handler: async (req, res) => {
           try {
+            const rejection = admissionRejection(ctx, req)
+            if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: { message: '宿主准入拒绝：未通过 Host/Origin 校验或浏览器登录态' } })
             if (!allowed(req, expectedPort)) return sendJson(res, 403, { ok: false, error: { message: '拒绝非本机回环页面的请求' } })
             const method = String(req.method ?? 'GET').toUpperCase()
             if (method !== 'GET' && method !== 'HEAD') return sendJson(res, 405, { ok: false, error: { message: '只支持 GET' } })
@@ -939,6 +958,8 @@ export function apply(ctx, config = {}) {
         path: `${API_BASE}/action`,
         handler: async (req, res) => {
           try {
+            const rejection = admissionRejection(ctx, req)
+            if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: { message: '宿主准入拒绝：未通过 Host/Origin 校验或浏览器登录态' } })
             if (!allowed(req, expectedPort)) return sendJson(res, 403, { ok: false, error: { message: '拒绝非本机回环页面的请求' } })
             if (String(req.method ?? 'GET').toUpperCase() !== 'POST') return sendJson(res, 405, { ok: false, error: { message: '只支持 POST' } })
             const payload = await readJsonBody(req)
@@ -1183,6 +1204,8 @@ export function apply(ctx, config = {}) {
         path: `${API_BASE}/pending`,
         handler: (req, res) => {
           try {
+            const rejection = admissionRejection(ctx, req)
+            if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: { message: '宿主准入拒绝：未通过 Host/Origin 校验或浏览器登录态' } })
             if (!allowed(req, expectedPort)) return sendJson(res, 403, { ok: false, error: { message: '拒绝非本机回环页面的请求' } })
             sweepPending()
             ok(res, {
