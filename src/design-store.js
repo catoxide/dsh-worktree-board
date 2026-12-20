@@ -200,19 +200,6 @@ export function linkSharedDir(sourceDir, targetDir, name) {
   }
 }
 
-/** 拆除联接：只删链接本身，绝不跟进目标目录（用 rmdir，对普通目录会失败而不是递归删）。 */
-export function unlinkSharedDir(dirPath) {
-  try {
-    fs.lstatSync(dirPath)
-  } catch {
-    return true // 都不存在了，算是干净
-  }
-  try {
-    execFileSync('cmd', ['/c', 'rmdir', dirPath], { windowsHide: true, stdio: 'ignore' })
-  } catch { /* 不是联接（普通目录会被拒绝）或正被占用 */ }
-  return !fs.existsSync(dirPath)
-}
-
 /** 把 source 检出的私有文档里与 target 不同的文件覆盖过去（合并时用）。 */
 export function copyDesignTree(sourceRoot, targetRoot, docs = DEFAULT_PRIVATE_DOCS) {
   const from = path.join(sourceRoot, docs)
